@@ -1,0 +1,56 @@
+{
+  "id": "JarvisPrnMon001",
+  "name": "JARVIS — Printer Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "c2b2d0de-0001-4a10-9e10-000000000001",
+      "name": "Every 5 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.containers.internal:7900/api/tool",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ tool: 'monitor_printer', source: 'n8n', args: { action: 'check' } }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "c2b2d0de-0002-4a10-9e10-000000000002",
+      "name": "JARVIS: monitor_printer check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [260, 0],
+      "onError": "continueRegularOutput",
+      "notes": "JARVIS does the poll, the state-change dedup and the Telegram send. It resolves the OctoPrint key from KeePass (jarvis/TAZ5/'octoprint api'), so no secret is stored in n8n. Silent unless the printer actually changed state."
+    }
+  ],
+  "connections": {
+    "Every 5 min": {
+      "main": [
+        [
+          { "node": "JARVIS: monitor_printer check", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": ["jarvis", "3d-printer", "octoprint"]
+}

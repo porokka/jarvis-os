@@ -22,6 +22,7 @@
     "code": true,
     "git": true,
     "python": true,
-    "terminal": true
+    "terminal": true,
+    "monitor_printer": true
   }
 }
