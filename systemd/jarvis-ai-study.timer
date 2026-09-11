@@ -1,0 +1,10 @@
+[Unit]
+Description=JARVIS nightly AI study at 02:00 (fires on wake if WSL was asleep)
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
