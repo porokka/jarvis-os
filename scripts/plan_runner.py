@@ -56,6 +56,7 @@ _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpu_broker
 import heartbeat
+import jarvis_history
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
@@ -1066,6 +1067,21 @@ async def run_once(r) -> Optional[dict]:
                 "total": total,
                 "summary": summary,
             }))
+
+            # Redis is ephemeral (this pubsub, the notify_key, the whole
+            # jarvis:plans hash) — nothing above survives a Redis restart or
+            # tells a fresh session this plan ever finished. plan.json on disk
+            # is durable and is exactly what still said "waiting_for_approval"
+            # for PLAN-20260908-001 two days after it actually completed.
+            if first:
+                try:
+                    jarvis_history.mark_plan_status(
+                        plan_id, "done" if done == total else "failed",
+                        message=f"plan_runner: {done}/{total} tasks done",
+                        payload={"done": done, "total": total},
+                    )
+                except Exception as e:
+                    print(f"[runner] mark_plan_status failed: {e}")
 
             if first:
                 icon = "✅" if done == total else "⚠️"
