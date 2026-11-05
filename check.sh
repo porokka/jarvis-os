@@ -82,10 +82,10 @@ fi
 echo ""
 
 # ── Next.js HUD ─────────────────────────────────────────────
-echo -e "${C}NEXT.JS HUD (:3000)${N}"
-hud=$(curl -sf --max-time 2 http://localhost:3000 2>/dev/null | head -1)
+echo -e "${C}NEXT.JS HUD (:3023)${N}"
+hud=$(curl -sf --max-time 2 http://localhost:3023 2>/dev/null | head -1)
 if [ -n "$hud" ]; then
-  ok "HUD online → http://localhost:3000"
+  ok "HUD online → http://localhost:3023"
 else
   warn "HUD not running"
   dim "Start (Windows): cd app && npm run dev"

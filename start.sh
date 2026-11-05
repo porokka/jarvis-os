@@ -41,9 +41,9 @@ python3 "$JARVIS_DIR/scripts/server.py" &
 SERVER_PID=$!
 
 # ── 4. Next.js UI ────────────────────────────────────────────
-if [ -d "$JARVIS_DIR/ui" ]; then
-  log "Starting Next.js UI on :3000..."
-  cd "$JARVIS_DIR/ui" && npm run dev &
+if [ -d "$JARVIS_DIR/app" ]; then
+  log "Starting Next.js UI on :3023..."
+  cd "$JARVIS_DIR/app" && npm run dev &
   UI_PID=$!
   cd "$JARVIS_DIR"
 fi
@@ -62,7 +62,7 @@ echo "╔═══════════════════════�
 echo "║     JARVIS OS ONLINE                 ║"
 echo "║                                      ║"
 echo "║  Voice bridge  → https://:7799       ║"
-echo "║  Web UI        → https://:3000       ║"
+echo "║  Web UI        → https://:3023       ║"
 echo "║  Mistral-Nemo  → RTX 2080            ║"
 echo "║  Qwen3-Coder   → RTX 3090            ║"
 echo "║  Unreal        → launch manually     ║"
