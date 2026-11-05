@@ -1,0 +1,19 @@
+[Unit]
+Description=JARVIS Invite Guard (flags/optionally removes untrusted calendar invites Titan auto-added)
+After=jarvis-react.service jarvis-redis.service
+Wants=jarvis-react.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/e/coding/jarvis-os
+EnvironmentFile=-/mnt/e/coding/jarvis-os/.env
+Environment=PYTHONUNBUFFERED=1
+# Safety: flag-only by default. Set INVITE_AUTO_REMOVE=1 to also delete
+# suspicious invites (every removal is logged to data/invite_removed_log.jsonl
+# and the source email always remains in the Titan inbox).
+ExecStart=/usr/bin/python3 -u /mnt/e/coding/jarvis-os/scripts/invite_ingest.py
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=jarvis.target

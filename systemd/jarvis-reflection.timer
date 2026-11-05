@@ -1,0 +1,13 @@
+[Unit]
+Description=Run JARVIS reflection nightly at 03:00 (catches up after WSL downtime)
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+# Persistent: if WSL was down at 03:00 (it usually is), the missed run
+# fires as soon as the machine is back — the self-sleeping daemon loop
+# could never guarantee this.
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

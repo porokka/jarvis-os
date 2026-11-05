@@ -1,0 +1,10 @@
+[Unit]
+Description=JARVIS nightly reflection — distill lessons from the day's log
+After=jarvis-redis.service jarvis-qdrant.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/mnt/e/coding/jarvis-os
+EnvironmentFile=-/mnt/e/coding/jarvis-os/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /mnt/e/coding/jarvis-os/scripts/reflection_daemon.py --yesterday

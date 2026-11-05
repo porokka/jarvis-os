@@ -1,0 +1,15 @@
+[Unit]
+Description=JARVIS llama.cpp container-reachability proxy (:8091 -> podman bridge)
+PartOf=jarvis.target
+After=jarvis-llama.service
+
+[Service]
+WorkingDirectory=/mnt/e/coding/jarvis-os
+EnvironmentFile=-/mnt/e/coding/jarvis-os/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /mnt/e/coding/jarvis-os/scripts/llama_proxy.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=jarvis.target

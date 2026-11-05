@@ -57,7 +57,12 @@ def call_jarvis_chat(text: str, update: dict | None = None) -> str:
         method="POST",
     )
 
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    # 20 min — deep-agent loops on broad/multi-destination travel queries can
+    # legitimately run 8 steps x 1-3 min each. A shorter timeout here doesn't
+    # stop react_server from finishing the work, it just disconnects before
+    # the result comes back — react then hits BrokenPipeError writing the
+    # response and the answer is silently lost. Found live 2026-08-18.
+    with urllib.request.urlopen(req, timeout=1200) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     return data.get("message", {}).get("content", "") or ""
@@ -67,7 +72,25 @@ def emit_event(event_type: str, message: str, data: dict | None = None) -> None:
     print(json.dumps({"type": event_type, "message": message, "data": data or {}}, ensure_ascii=False), flush=True)
 
 
+# Prefix that routes a message to the actual Claude Code CLI (see
+# claude_bridge.py) instead of Jarvis's own Ollama-backed pipeline — same
+# bot, same chat, same allowlist (already enforced upstream in
+# TelegramGateway before handle_message is ever called), just a different
+# backend for local-machine work Jarvis itself can't do.
+CLAUDE_TRIGGER_PREFIXES = ("/claude", "claude:")
+
+
 def handle_message(text: str, update: dict) -> str:
+    stripped = (text or "").strip()
+    lowered = stripped.lower()
+    for prefix in CLAUDE_TRIGGER_PREFIXES:
+        if lowered.startswith(prefix):
+            from claude_bridge import ask_claude
+            prompt = stripped[len(prefix):].strip()
+            if not prompt:
+                return "Say what you want Claude Code to do after the prefix, e.g. `/claude check jarvis-react logs`."
+            return ask_claude(prompt)
+
     return call_jarvis_chat(text, update)
 
 

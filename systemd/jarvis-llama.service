@@ -9,6 +9,7 @@ ExecStart=/mnt/e/coding/llama.cpp/build/bin/llama-server \
   --mmproj /mnt/e/models/gemma4-e4b/mmproj-BF16.gguf \
   --n-gpu-layers 99 \
   --ctx-size 8192 \
+  --fit off \
   --port 8091
 Restart=always
 RestartSec=5

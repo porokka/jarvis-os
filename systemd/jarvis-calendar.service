@@ -1,0 +1,16 @@
+[Unit]
+Description=JARVIS Calendar Monitor (Titan CalDAV -> :7900/api/events)
+After=jarvis-react.service jarvis-redis.service
+Wants=jarvis-react.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/e/coding/jarvis-os
+EnvironmentFile=-/mnt/e/coding/jarvis-os/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /mnt/e/coding/jarvis-os/scripts/calendar_monitor.py
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=jarvis.target

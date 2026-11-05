@@ -76,6 +76,14 @@ for u in "${CORE_UNITS[@]}" "${OPTIONAL_UNITS[@]}"; do
   cp "$SCRIPT_DIR/$u.service" "$UNIT_DIR/"
 done
 
+# Timer-driven agents (oneshot service + persistent timer each)
+cp "$SCRIPT_DIR/jarvis-reflection.service" "$UNIT_DIR/"
+cp "$SCRIPT_DIR/jarvis-reflection.timer" "$UNIT_DIR/"
+cp "$SCRIPT_DIR/jarvis-briefing.service" "$UNIT_DIR/"
+cp "$SCRIPT_DIR/jarvis-briefing.timer" "$UNIT_DIR/"
+cp "$SCRIPT_DIR/jarvis-ai-study.service" "$UNIT_DIR/"
+cp "$SCRIPT_DIR/jarvis-ai-study.timer" "$UNIT_DIR/"
+
 systemctl --user daemon-reload
 
 echo "[JARVIS] Enabling core units..."
@@ -83,6 +91,12 @@ systemctl --user enable jarvis.target
 for u in "${CORE_UNITS[@]}"; do
   systemctl --user enable "$u" >/dev/null
 done
+systemctl --user enable --now jarvis-reflection.timer >/dev/null 2>&1 \
+  && echo "[JARVIS] Reflection timer enabled (nightly 03:00, catches up missed runs)"
+systemctl --user enable --now jarvis-briefing.timer >/dev/null 2>&1 \
+  && echo "[JARVIS] Briefing timer enabled (mornings 07:30, catches up missed runs)"
+systemctl --user enable --now jarvis-ai-study.timer >/dev/null 2>&1 \
+  && echo "[JARVIS] AI study timer enabled (nightly 02:00, catches up missed runs)"
 
 # Linger: user services start at boot without a login session
 if command -v loginctl >/dev/null 2>&1; then

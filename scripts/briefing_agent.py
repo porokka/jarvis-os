@@ -90,15 +90,22 @@ def _send_telegram(text: str) -> None:
     if not token or not chat_ids:
         log.warning("telegram not configured — printing instead:\n%s", text)
         return
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from services.telegram_gateway import TelegramGateway
+    pieces = TelegramGateway._split_for_telegram(text) or [""]
     for chat_id in chat_ids:
-        try:
-            payload = urllib.parse.urlencode({"chat_id": chat_id, "text": text[:3900]}).encode()
-            urllib.request.urlopen(urllib.request.Request(
-                f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            ), timeout=15)
-        except Exception as e:
-            log.warning("telegram send failed: %s", e)
+        for i, piece in enumerate(pieces):
+            if i:
+                time.sleep(0.3)
+            try:
+                payload = urllib.parse.urlencode({"chat_id": chat_id, "text": piece}).encode()
+                urllib.request.urlopen(urllib.request.Request(
+                    f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                ), timeout=15)
+            except Exception as e:
+                log.warning("telegram send failed (chunk %d/%d): %s", i + 1, len(pieces), e)
 
 
 # ── sections ─────────────────────────────────────────────────────────────────
@@ -417,7 +424,13 @@ def section_ai_study() -> str:
         digest = r.get("jarvis:ai_study:latest")
         if not digest:
             return ""
-        return "AI study (last night):\n" + digest[:800]
+        # No tight cap here — the digest is legitimately several KB across
+        # 5-6 topics, and _send_telegram now chunks arbitrarily long text
+        # into ordered messages instead of the old single 3900-char send.
+        # An 800-char cap used to cut this to roughly one topic every
+        # morning regardless of chunking; this sanity backstop just guards
+        # against a runaway digest, not normal-length nights.
+        return "AI study (last night):\n" + digest[:9000]
     except Exception as e:
         log.warning("ai_study section failed: %s", e)
         return ""

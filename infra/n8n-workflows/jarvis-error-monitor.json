@@ -1,0 +1,68 @@
+{
+  "id": "JarvisErrMon0001",
+  "name": "JARVIS — n8n Error Monitor",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "b1a1c0de-0001-4a10-9e10-000000000001",
+      "name": "On Workflow Error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Shape the n8n error payload into a JARVIS /api/events envelope.\nconst err = $input.first().json || {};\nconst wf = err.workflow || {};\nconst ex = err.execution || {};\nconst errorObj = ex.error || err.error || {};\nconst lastNode = ex.lastNodeExecuted || (errorObj.node && errorObj.node.name) || 'unknown';\nconst msg = errorObj.message || 'Unknown error';\n\nreturn [{\n  json: {\n    type: 'n8n_workflow_error',\n    source: 'n8n',\n    message: `Workflow '${wf.name || 'unknown'}' failed at node '${lastNode}': ${msg}`,\n    data: {\n      workflow_id: wf.id || null,\n      workflow_name: wf.name || null,\n      execution_id: ex.id || null,\n      execution_url: ex.url || null,\n      last_node: lastNode,\n      mode: ex.mode || null,\n      error: msg,\n      stack: errorObj.stack || null,\n      timestamp: new Date().toISOString()\n    }\n  }\n}];"
+      },
+      "id": "b1a1c0de-0002-4a10-9e10-000000000002",
+      "name": "Build Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.containers.internal:7900/api/events",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "b1a1c0de-0003-4a10-9e10-000000000003",
+      "name": "POST /api/events (JARVIS)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 0]
+    }
+  ],
+  "connections": {
+    "On Workflow Error": {
+      "main": [
+        [
+          { "node": "Build Event", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Build Event": {
+      "main": [
+        [
+          { "node": "POST /api/events (JARVIS)", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    { "name": "jarvis" },
+    { "name": "monitoring" }
+  ],
+  "meta": {
+    "description": "Fires on any n8n workflow failure (when set as that workflow's Error Workflow, or as the instance default error workflow) and POSTs the failure to JARVIS at :7900/api/events (log-only). host.containers.internal resolves to 10.255.255.254 (the host); requires the ReAct server started with JARVIS_BIND_EXTRA=10.255.255.254."
+  }
+}

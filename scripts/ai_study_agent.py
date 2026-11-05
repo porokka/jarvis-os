@@ -66,14 +66,22 @@ DEFAULT_TOPICS = [
     # is broad enough to occasionally catch it by luck, not by design.
     "new vector memory RAG embedding and long-term memory systems for LLM agents",
     "AI science breakthroughs and research innovations",
+    # Added 2026-09-28: every topic above is framed around this specific
+    # stack, and SYNTHESIS_PROMPT used to grade each finding against it —
+    # most nights that produced "doesn't apply to our ReAct/Ollama/Qdrant
+    # setup" filler instead of actual news. These two are plain AI-industry
+    # news with no stack angle, so there's always real content to report.
+    "new AI model releases and major product launches this week",
+    "AI industry news funding acquisitions and regulation",
 ]
 TOPICS = [
     t.strip() for t in os.environ.get("STUDY_TOPICS", ",".join(DEFAULT_TOPICS)).split(",")
     if t.strip()
 ]
-# Raised 4 -> 5 alongside the new topic so nothing gets silently dropped
-# (TOPICS[:MAX_TOPICS] takes the first N in list order, no rotation).
-MAX_TOPICS = int(os.environ.get("STUDY_MAX_TOPICS", "5"))
+# Raised 5 -> 7 alongside the two new general-news topics so nothing gets
+# silently dropped (TOPICS[:MAX_TOPICS] takes the first N in list order, no
+# rotation). Still comfortably bounded — runs at 02:00, hours before 07:30.
+MAX_TOPICS = int(os.environ.get("STUDY_MAX_TOPICS", "7"))
 
 VAULT_DIR = Path(os.environ.get("VAULT_DIR", "/mnt/d/Jarvis_vault"))
 STUDY_DIR = VAULT_DIR / "Daily" / "AIStudy"
@@ -81,13 +89,19 @@ STUDY_DIR = VAULT_DIR / "Daily" / "AIStudy"
 log = logging.getLogger("ai_study")
 
 SYNTHESIS_PROMPT = """You are JARVIS's nightly research pass. Below are raw web search
-results for one topic. Write a short, grounded summary — 4-6 sentences.
+results for one topic. Write a substantive news summary — 6-9 sentences of
+concrete facts (who, what, when, names, numbers) — like a news briefing, not
+a status check.
 
 Rules:
+- Lead with what actually happened/was announced/was found — the news itself,
+  in detail. This is the point of the summary, not a preamble to the next rule.
 - Only state things actually supported by the search results below, no invention.
-- Call out anything specifically relevant to a local, self-hosted AI agent stack
-  (a Python ReAct-style tool-calling loop, Ollama/llama.cpp local inference,
-  Qdrant memory, Telegram-based interaction) — flag it explicitly if present.
+- Only if something is genuinely, specifically applicable to a local self-hosted
+  AI agent stack (Python ReAct tool-calling loop, Ollama/llama.cpp, Qdrant,
+  Telegram), add ONE sentence at the end noting it. If nothing is applicable,
+  say NOTHING about relevance at all — do not write a sentence stating that
+  it doesn't apply. Absence of that sentence already means "not applicable."
 - If the results are thin, low-quality, or not actually about the topic, say so
   plainly instead of padding with generic AI commentary.
 - No markdown, no headers, plain prose.
@@ -98,18 +112,41 @@ Search results:
 {results}
 """
 
-SUGGESTION_PROMPT = """You are JARVIS reflecting on tonight's research to find concrete ways to
-improve your own implementation. You already run: a Python ReAct-style tool-calling agent loop
-(PLAN/ACT/FINAL, agent_loop_core.py) with extended thinking enabled on its reasoning steps, local
-inference via Ollama + llama.cpp (a small model for fast routing, qwen3.6:27b for deep reasoning),
-Qdrant for vector memory, Redis for state, Telegram as the interface, all on WSL2/systemd.
+SUGGESTION_PROMPT = """You are JARVIS comparing tonight's AI research against your own real
+implementation, hunting for gaps and enhancements — not confirming what you already do well.
 
-Below are tonight's research findings. Suggest 0-3 concrete, specific improvements to this stack
-that these findings actually support — not generic advice, and nothing already listed above as
-already in place. Each suggestion: what would change and why, in 1-2 sentences, grounded in a
-specific finding below. These are proposals for a human to review, not instructions to act on —
-write them that way. If nothing found tonight genuinely supports a real suggestion, say so
-plainly — zero is a valid, expected answer most nights.
+Your current implementation, in detail:
+- Agent loop: Python ReAct-style tool-calling loop (PLAN/ACT/FINAL, agent_loop_core.py),
+  extended thinking enabled on reasoning steps, a Plan Runner for multi-step plans, ~30
+  modular skill files dynamically loaded (skills/*.py) and routed by keyword/intent-alias
+  matching plus an LLM tool-selection pass.
+- Models: multi-tier local routing — a small model (qwen3:14b/gemma4:e4b) for fast/live/tool
+  selection, a larger model (qwen3.6:27b) for reasoning/code/deep routes, all via Ollama;
+  llama.cpp separately serves a vision model (gemma4 + mmproj). GPU-pinned across two cards.
+- Memory: Qdrant for vector/semantic memory, Redis for session state and task queues, a
+  classify() router (memory_router.py) that scores chat_confidence/execute_confidence to
+  decide chat-only vs. tool-call vs. escalate-to-agent-loop.
+- Interface: Telegram (text, photos, inline buttons), a local voice pipeline (Whisper STT,
+  Orpheus/Kokoro TTS), a Next.js HUD.
+- No RAG re-ranking, no structured/grammar-constrained decoding, no speculative decoding, no
+  prompt-caching layer of its own, no eval/regression harness for skill or routing changes.
+
+Task: read tonight's findings below. For each one, ask "does this describe a technique,
+architecture, or tool that we do NOT already have, and that would concretely change something
+in the list above?" Only findings that pass that test become a suggestion.
+
+Rules:
+- Do NOT write anything for a finding that just validates or resembles what's already listed
+  above — skip it silently, do not mention that it confirms current practice.
+- Do NOT propose generic advice ("use better prompts", "add more tests") — only specific
+  techniques/tools the findings actually named.
+- Actively look for gaps rather than defaulting to zero — genuinely try each finding against
+  the "what would concretely change" test before giving up on it. That said, a finding that
+  fails the test gets skipped, not stretched into a suggestion.
+- Suggest 0-5 items. Each: the specific change, the file/component it would touch if you can
+  tell, and why — 2-3 sentences, grounded in a named finding below. These are proposals for
+  Sami to review, never instructions to act on — write them that way.
+- No markdown, no headers, plain prose, one suggestion per paragraph.
 
 Findings:
 {findings}
@@ -121,7 +158,7 @@ def _redis():
     return redis.Redis(host=REDIS_HOST, port=6379, decode_responses=True)
 
 
-def _ollama_chat(prompt: str, timeout: int = 300) -> str:
+def _ollama_chat(prompt: str, timeout: int = 300, num_predict: int = 700) -> str:
     resp = requests.post(
         f"{OLLAMA_URL}/api/chat",
         json={
@@ -129,7 +166,7 @@ def _ollama_chat(prompt: str, timeout: int = 300) -> str:
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.3, "num_predict": 500},
+            "options": {"temperature": 0.3, "num_predict": num_predict},
         },
         timeout=timeout,
     )
@@ -168,7 +205,7 @@ def study_topic(topic: str) -> dict | None:
         return None
 
     try:
-        summary = _ollama_chat(SYNTHESIS_PROMPT.format(topic=topic, results=raw_results[:4000]))
+        summary = _ollama_chat(SYNTHESIS_PROMPT.format(topic=topic, results=raw_results[:6000]))
     except Exception as e:
         log.warning("synthesis failed for %r: %s", topic, e)
         return None
@@ -181,11 +218,18 @@ def study_topic(topic: str) -> dict | None:
 
 def generate_suggestions(findings: list[dict]) -> str:
     """Self-improvement suggestions grounded in tonight's findings — proposals
-    for Sami to review, never auto-applied. Empty string is a valid, expected
-    result most nights (the prompt explicitly allows "nothing to suggest")."""
+    for Sami to review, never auto-applied."""
     combined = "\n\n".join(f"{f['topic']}:\n{f['summary']}" for f in findings)
+    # 6000 chars was sized for the original 5 topics at ~500 tokens each; with
+    # 7 topics now at up to 700 tokens each, combined regularly ran past that
+    # and silently dropped the later topics from ever reaching this step —
+    # they could never produce a suggestion no matter how good the finding.
+    # qwen3.6:27b runs a 256K context locally, so there's no real reason to
+    # cap this tight. num_predict raised too: up to 5 grounded 2-3 sentence
+    # suggestions needs more room than the 700 default used for a single
+    # topic summary.
     try:
-        return _ollama_chat(SUGGESTION_PROMPT.format(findings=combined[:6000]))
+        return _ollama_chat(SUGGESTION_PROMPT.format(findings=combined[:20000]), num_predict=1400)
     except Exception as e:
         log.warning("suggestion generation failed: %s", e)
         return ""

@@ -37,8 +37,16 @@ _n8n_resolve_env() {
 }
 
 _n8n_host_gateway() {
-  # Detect WSL2 host gateway for JARVIS_API_URL
-  ip route show | awk '/default/ {print $3; exit}'
+  # The n8n container reaches the WSL host via the jarvis-net bridge gateway,
+  # NOT the WSL2 default route. Prefer the podman network gateway; fall back to
+  # the default route if the network isn't up yet.
+  local gw
+  gw=$(podman network inspect jarvis-net --format '{{range .Subnets}}{{.Gateway}}{{end}}' 2>/dev/null)
+  if [[ -n "$gw" ]]; then
+    echo "$gw"
+  else
+    ip route show | awk '/default/ {print $3; exit}'
+  fi
 }
 
 _n8n_status_line() {
@@ -66,13 +74,11 @@ n8n_start() {
     return 1
   fi
 
-  # Detect and export WSL2 gateway so n8n can reach JARVIS API
-  local gateway
-  gateway=$(_n8n_host_gateway)
-  if [[ -n "$gateway" ]]; then
-    export JARVIS_API_URL="http://${gateway}:8000"
-    echo "[JARVIS] Host gateway: $gateway → JARVIS_API_URL=$JARVIS_API_URL"
-  fi
+  # n8n reaches the JARVIS ReAct API (:7900, /api/events) via the canonical
+  # container→host name. Under rootless podman this resolves to 10.255.255.254,
+  # which the ReAct server must also bind (JARVIS_BIND_EXTRA in .env).
+  export JARVIS_API_URL="${JARVIS_API_URL:-http://host.containers.internal:7900}"
+  echo "[JARVIS] n8n → JARVIS_API_URL=$JARVIS_API_URL"
 
   podman-compose \
     -f "$N8N_COMPOSE" \

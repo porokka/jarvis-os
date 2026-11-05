@@ -1,0 +1,15 @@
+[Unit]
+Description=JARVIS Chatterbox multilingual TTS (:5200, Finnish + 22 languages)
+PartOf=jarvis.target
+After=network.target
+
+[Service]
+WorkingDirectory=/mnt/e/coding/jarvis-os
+EnvironmentFile=-/mnt/e/coding/jarvis-os/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /mnt/e/coding/jarvis-os/scripts/chatterbox_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=jarvis.target

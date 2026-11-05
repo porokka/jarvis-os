@@ -11,6 +11,18 @@ Fixes compared to the earlier script:
   - MIME is always rebuilt as valid RFC822 with multipart/mixed when attachments exist.
   - Plain + HTML body are preserved as multipart/alternative.
 
+Sender/completeness fixes (2026-08-24):
+  - Real SMTP senders resolved from MAPI props (PidTagSenderSmtpAddress etc.)
+    instead of Exchange X.500 (/O=.../CN=...) addresses or bare display names.
+  - Sent/Drafts items with X.500-only senders fall back to the mailbox owner
+    (--owner, defaults to --user) with the display name attached.
+  - Recipients resolved via PR_SMTP_ADDRESS and split into real To/Cc/Bcc
+    by PR_RECIPIENT_TYPE (previously everything landed in To).
+  - Thread-Topic/Thread-Index, Importance/X-Priority, List-Id headers preserved;
+    IMAP flags now include \\Answered, \\Flagged, \\Draft.
+  - Synthetic Message-IDs still hash the raw PST sender chain, so re-running
+    the import replaces previously imported (bad-sender) copies, not duplicates.
+
 Dependencies:
     pip install libpff-python vobject
 
@@ -24,6 +36,7 @@ Usage:
 
 import argparse
 import imaplib
+import re
 import email
 import email.utils
 import email.header
@@ -106,6 +119,24 @@ EMAIL_SKIP_CLASSES = {
     "ipm.task", "ipm.stickynote", "ipm.schedule",
 }
 
+# MAPI property ids (see [MS-OXPROPS])
+PR_SENDER_NAME                     = 0x0C1A
+PR_SENDER_EMAIL_ADDRESS            = 0x0C1F
+PR_SENDER_SMTP_ADDRESS             = 0x5D01
+PR_SENT_REPRESENTING_SMTP_ADDRESS  = 0x5D02
+PR_SENT_REPRESENTING_EMAIL_ADDRESS = 0x0065
+PR_SENT_REPRESENTING_NAME          = 0x0042
+PR_RECIPIENT_SMTP_ADDRESS          = 0x39FE
+PR_RECIPIENT_EMAIL_ADDRESS         = 0x3003
+PR_RECIPIENT_DISPLAY_NAME          = 0x3001
+PR_RECIPIENT_TYPE                  = 0x0C15   # 1=To, 2=Cc, 3=Bcc
+PR_IMPORTANCE                      = 0x0017   # 0=low, 1=normal, 2=high
+PR_LAST_VERB_EXECUTED              = 0x1081   # 102/103=replied, 104=forwarded
+PR_FLAG_STATUS                     = 0x1090   # 2=flagged
+
+# Sent-side folders where an unresolvable sender is the mailbox owner.
+SENT_SIDE_ROOTS = {"Sent", "Drafts"}
+
 # ─── Generic helpers ─────────────────────────────────────────────────────────
 
 def safe_str(obj, attr, default=""):
@@ -159,13 +190,22 @@ def get_ts(msg) -> float:
 
 
 def get_flags(msg) -> str:
+    flags = []
     try:
         f = getattr(msg, "message_flags", 0) or 0
-        if isinstance(f, int) and (f & 0x01):
-            return "\\Seen"
+        if isinstance(f, int):
+            if f & 0x01:  # MSGFLAG_READ
+                flags.append("\\Seen")
+            if f & 0x08:  # MSGFLAG_UNSENT (draft)
+                flags.append("\\Draft")
     except Exception:
         pass
-    return ""
+    verb = get_record_entry_int(msg, {PR_LAST_VERB_EXECUTED})
+    if verb in (102, 103):  # reply / reply-all
+        flags.append("\\Answered")
+    if get_record_entry_int(msg, {PR_FLAG_STATUS}) == 2:
+        flags.append("\\Flagged")
+    return " ".join(flags)
 
 
 def imap_folder_name(pst_path: str) -> str:
@@ -236,6 +276,43 @@ def get_record_entry_string(obj, wanted_types):
         pass
 
     return ""
+
+
+def get_record_entry_string_ordered(obj, props) -> str:
+    """Try MAPI string properties in priority order, return first non-empty."""
+    for p in props:
+        v = get_record_entry_string(obj, {p})
+        if v and v.strip():
+            return v.strip()
+    return ""
+
+
+def get_record_entry_int(obj, wanted_types):
+    try:
+        for rsi in range(obj.number_of_record_sets):
+            rs = obj.get_record_set(rsi)
+            for ei in range(rs.number_of_entries):
+                entry = rs.get_entry(ei)
+                if getattr(entry, "entry_type", None) not in wanted_types:
+                    continue
+                for attr in ("data_as_integer", "get_data_as_integer"):
+                    try:
+                        v = getattr(entry, attr, None)
+                        if callable(v):
+                            v = v()
+                        if v is not None:
+                            return int(v)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return None
+
+
+def looks_like_smtp(addr: str) -> bool:
+    """True for real SMTP addresses, False for Exchange X.500 (/O=.../CN=...) or bare names."""
+    a = (addr or "").strip()
+    return "@" in a and not a.startswith("/") and " " not in a.split("@")[-1]
 
 def attachment_filename(att, index: int, data: bytes = b"") -> str:
 
@@ -479,6 +556,9 @@ class IMAPClient:
         self.delete_existing = delete_existing
         self.conn = None
         self._folders: set[str] = set()
+        # folder -> {message-id: [uid, ...]}. Titan's SEARCH HEADER Message-ID
+        # always returns empty, so dedup must use a fetched index instead.
+        self._msgid_index: dict = {}
 
     def connect(self):
         log.info(f"Connecting to {self.host}:{self.port} ({'SSL' if self.ssl else 'STARTTLS'})")
@@ -490,6 +570,30 @@ class IMAPClient:
         self.conn.login(self.user, self.password)
         log.info("Logged in successfully.")
         self._refresh()
+
+    def reconnect(self):
+        """Titan kills IMAP connections after a 3h TTL ('Time to live expired,
+        please reconnect') — reconnect and carry on. Message-ID index survives."""
+        try:
+            self.conn.shutdown()
+        except Exception:
+            pass
+        for attempt in range(1, 6):
+            try:
+                log.info(f"Reconnecting (attempt {attempt})...")
+                self.connect()
+                return
+            except Exception as e:
+                log.warning(f"Reconnect failed: {e}")
+                time.sleep(min(60, 5 * attempt))
+        raise RuntimeError("Could not reconnect to IMAP server")
+
+    @staticmethod
+    def _is_conn_error(exc: Exception) -> bool:
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return any(t in text for t in (
+            "time to live", "eof", "socket error", "connection closed",
+            "connection reset", "broken pipe", "ssl", "abort", "timed out"))
 
     def _refresh(self):
         status, folders = self.conn.list()
@@ -519,49 +623,91 @@ class IMAPClient:
                 except imaplib.IMAP4.error as e:
                     log.warning(f"  Create folder '{partial}' failed: {e}")
 
+    def _folder_msgid_index(self, folder: str) -> dict:
+        """Fetch all Message-IDs in a folder once and index msgid -> [uids]."""
+        if folder in self._msgid_index:
+            return self._msgid_index[folder]
+        index: dict = {}
+        self._msgid_index[folder] = index
+        try:
+            status, _ = self.conn.select(f'"{folder}"', readonly=False)
+            if status != "OK":
+                return index
+            status, data = self.conn.uid("SEARCH", None, "ALL")
+            if status != "OK" or not data or not data[0]:
+                return index
+            uids = data[0].split()
+            log.info(f"  Indexing {len(uids)} Message-IDs in '{folder}' for dedup...")
+            for i in range(0, len(uids), 500):
+                chunk = b",".join(uids[i:i + 500])
+                status, rows = self.conn.uid(
+                    "FETCH", chunk, "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+                if status != "OK":
+                    continue
+                for row in rows or []:
+                    if not isinstance(row, tuple):
+                        continue
+                    m = re.search(rb"UID (\d+)", row[0])
+                    if not m:
+                        continue
+                    hdr = email.message_from_bytes(row[1])
+                    mid = str(hdr.get("Message-ID") or "").strip()
+                    if mid:
+                        index.setdefault(mid, []).append(m.group(1).decode())
+        except Exception as e:
+            if self._is_conn_error(e):
+                # partial index must not be cached as complete
+                self._msgid_index.pop(folder, None)
+                raise
+            log.warning(f"  Message-ID index for '{folder}' failed: {e}")
+        return index
+
     def delete_by_message_id(self, folder: str, raw: bytes):
+        """Delete existing copies of this message. Titan's SEARCH HEADER
+        Message-ID silently matches nothing, so use a fetched per-folder index."""
         if not self.delete_existing:
             return
         try:
             parsed = email.message_from_bytes(raw, policy=email.policy.default)
-            msgid = parsed.get("Message-ID")
+            msgid = str(parsed.get("Message-ID") or "").strip()
             if not msgid:
                 return
 
             self.ensure_folder(folder)
+            index = self._folder_msgid_index(folder)
+            uids = index.pop(msgid, [])
+            if not uids:
+                return
+
             status, _ = self.conn.select(f'"{folder}"', readonly=False)
             if status != "OK":
                 return
-
-            # HEADER search expects the Message-ID value including angle brackets.
-            status, data = self.conn.search(None, "HEADER", "Message-ID", f'"{msgid}"')
-            if status != "OK" or not data or not data[0]:
-                return
-
-            ids = data[0].split()
-            for seq_id in ids:
-                self.conn.store(seq_id, "+FLAGS", "\\Deleted")
-
-            if ids:
-                log.info(f"  Deleted {len(ids)} existing message(s) with Message-ID {msgid}")
-                self.conn.expunge()
+            for uid in uids:
+                self.conn.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+            self.conn.expunge()
+            log.info(f"  Deleted {len(uids)} existing message(s) with Message-ID {msgid}")
         except Exception as e:
+            if self._is_conn_error(e):
+                raise  # let append()'s retry reconnect and redo this message
             log.warning(f"Delete existing message failed: {e}")
 
     def append(self, folder: str, raw: bytes, flags: str = "", ts=None) -> bool:
-        self.ensure_folder(folder)
-        self.delete_by_message_id(folder, raw)
-        try:
-            imap_date = imaplib.Time2Internaldate(ts or time.time())
-            flag_str = f"({flags})" if flags else "()"
-            status, _ = self.conn.append(f'"{folder}"', flag_str, imap_date, raw)
-            return status == "OK"
-        except imaplib.IMAP4.error as e:
-            log.error(f"  APPEND '{folder}' failed: {e}")
-            return False
-        except Exception as e:
-            log.error(f"  APPEND '{folder}' failed: {e}")
-            return False
+        for attempt in (1, 2):
+            try:
+                self.ensure_folder(folder)
+                self.delete_by_message_id(folder, raw)
+                imap_date = imaplib.Time2Internaldate(ts or time.time())
+                flag_str = f"({flags})" if flags else "()"
+                status, _ = self.conn.append(f'"{folder}"', flag_str, imap_date, raw)
+                return status == "OK"
+            except Exception as e:
+                if attempt == 1 and self._is_conn_error(e):
+                    log.warning(f"  Connection error on APPEND '{folder}' ({e}) - reconnecting")
+                    self.reconnect()
+                    continue
+                log.error(f"  APPEND '{folder}' failed: {e}")
+                return False
+        return False
 
     def disconnect(self):
         if self.conn:
@@ -601,35 +747,116 @@ def stable_message_id(msg, subject: str, sender: str, ts: float) -> str:
     return f"<pst-{digest}@pst-migration.local>"
 
 
+def resolve_sender(msg, header_map: dict, default_sender: str = "") -> str:
+    """
+    Return a real RFC822 From value. Priority:
+      1. original transport-header From (real SMTP world data)
+      2. MAPI SMTP properties (PidTagSenderSmtpAddress etc.)
+      3. pypff sender_email_address, but only if it is SMTP (not X.500)
+      4. default_sender (mailbox owner — correct for Sent/Drafts, where
+         Exchange stores only an X.500 address and no transport headers)
+    A display name is attached whenever one is known.
+    """
+    hdr_from = decode_hdr(header_map.get("from", "")).strip()
+    if hdr_from:
+        name, addr = email.utils.parseaddr(hdr_from)
+        if looks_like_smtp(addr):
+            return email.utils.formataddr((name, addr)) if name else addr
+
+    name = decode_hdr(first_nonempty(
+        safe_str(msg, "sender_name"),
+        get_record_entry_string_ordered(msg, [PR_SENDER_NAME, PR_SENT_REPRESENTING_NAME]),
+    ))
+
+    addr = ""
+    for prop in (PR_SENDER_SMTP_ADDRESS, PR_SENT_REPRESENTING_SMTP_ADDRESS,
+                 PR_SENDER_EMAIL_ADDRESS, PR_SENT_REPRESENTING_EMAIL_ADDRESS):
+        v = get_record_entry_string(msg, {prop})
+        if looks_like_smtp(v):
+            addr = v.strip()
+            break
+
+    if not addr:
+        v = safe_str(msg, "sender_email_address")
+        if looks_like_smtp(v):
+            addr = v.strip()
+
+    if not addr and looks_like_smtp(name):
+        # Some PSTs put the SMTP address in the name field.
+        addr, name = name, ""
+
+    if not addr:
+        addr = default_sender or "unknown@pst-import.invalid"
+
+    return email.utils.formataddr((name, addr)) if name and name != addr else addr
+
+
+def resolve_recipient(r):
+    """Return (name, smtp_addr) for a pypff recipient, preferring real SMTP over X.500."""
+    name = decode_hdr(first_nonempty(
+        safe_str(r, "display_name"),
+        safe_str(r, "name"),
+        get_record_entry_string(r, {PR_RECIPIENT_DISPLAY_NAME}),
+    ))
+    addr = ""
+    for prop in (PR_RECIPIENT_SMTP_ADDRESS, PR_RECIPIENT_EMAIL_ADDRESS):
+        v = get_record_entry_string(r, {prop})
+        if looks_like_smtp(v):
+            addr = v.strip()
+            break
+    if not addr:
+        for attr in ("smtp_address", "email_address"):
+            v = safe_str(r, attr)
+            if looks_like_smtp(v):
+                addr = v.strip()
+                break
+    if not addr and looks_like_smtp(name):
+        addr, name = name, ""
+    return name, addr
+
+
 def add_recipients(m: EmailMessage, msg, header_map: dict):
-    if header_map.get("to"):
-        m["To"] = header_map["to"]
-    else:
-        rcpts = []
-        try:
-            for i in range(msg.number_of_recipients):
-                r = msg.get_recipient(i)
-                addr = first_nonempty(
-                    safe_str(r, "email_address"),
-                    safe_str(r, "smtp_address"),
-                )
-                name = first_nonempty(
-                    safe_str(r, "display_name"),
-                    safe_str(r, "name"),
-                )
-                if addr:
-                    rcpts.append(email.utils.formataddr((name, addr)) if name else addr)
-        except Exception:
-            pass
-        m["To"] = ", ".join(rcpts) if rcpts else "undisclosed-recipients:;"
+    # Original transport headers are the most faithful source when present.
+    if header_map.get("to") or header_map.get("cc"):
+        if header_map.get("to"):
+            m["To"] = header_map["to"]
+        if header_map.get("cc"):
+            m["Cc"] = header_map["cc"]
+        if header_map.get("bcc"):
+            m["Bcc"] = header_map["bcc"]
+        if not m.get("To"):
+            m["To"] = "undisclosed-recipients:;"
+        return
 
-    if header_map.get("cc"):
-        m["Cc"] = header_map["cc"]
-    if header_map.get("bcc"):
-        m["Bcc"] = header_map["bcc"]
+    # Rebuild To/Cc/Bcc from the PST recipient table (Sent items have no headers).
+    buckets = {1: [], 2: [], 3: []}  # PR_RECIPIENT_TYPE: To / Cc / Bcc
+    try:
+        for i in range(msg.number_of_recipients):
+            r = msg.get_recipient(i)
+            name, addr = resolve_recipient(r)
+            if not addr and not name:
+                continue
+            entry = email.utils.formataddr((name, addr)) if name and addr else (addr or name)
+            rtype = get_record_entry_int(r, {PR_RECIPIENT_TYPE})
+            if rtype is None:
+                try:
+                    rtype = int(getattr(r, "type", None) or getattr(r, "recipient_type", None) or 1)
+                except Exception:
+                    rtype = 1
+            if rtype not in (1, 2, 3):
+                rtype = 1
+            buckets[rtype].append(entry)
+    except Exception:
+        pass
+
+    m["To"] = ", ".join(buckets[1]) if buckets[1] else "undisclosed-recipients:;"
+    if buckets[2]:
+        m["Cc"] = ", ".join(buckets[2])
+    if buckets[3]:
+        m["Bcc"] = ", ".join(buckets[3])
 
 
-def msg_to_rfc822(msg) -> bytes | None:
+def msg_to_rfc822(msg, default_sender: str = "") -> bytes | None:
     """
     Build a clean RFC822 message and always attach PST attachments.
 
@@ -649,15 +876,19 @@ def msg_to_rfc822(msg) -> bytes | None:
             "(no subject)",
         ))
 
-        sender_addr = first_nonempty(
+        sender_addr = resolve_sender(msg, header_map, default_sender)
+
+        # Hash on the RAW sender chain (as the original import did) so reruns
+        # generate identical Message-IDs and replace the old badly-imported
+        # copies instead of duplicating them.
+        raw_sender = first_nonempty(
             header_map.get("from"),
             safe_str(msg, "sender_email_address"),
             safe_str(msg, "sender_name"),
             "unknown@unknown",
         )
-
         ts = get_ts(msg)
-        msgid = stable_message_id(msg, subject, sender_addr, ts)
+        msgid = stable_message_id(msg, subject, raw_sender, ts)
 
         attachments = list(iter_attachments(msg))
 
@@ -668,11 +899,23 @@ def msg_to_rfc822(msg) -> bytes | None:
         m["Date"] = header_map.get("date") or email.utils.formatdate(ts, usegmt=True)
         m["Message-ID"] = msgid
 
-        # Optional useful threading headers.
-        for hdr in ("references", "in-reply-to", "reply-to"):
+        # Threading / provenance headers worth preserving from the original mail.
+        for hdr in ("references", "in-reply-to", "reply-to", "thread-topic",
+                    "thread-index", "importance", "x-priority", "sender",
+                    "list-id", "list-unsubscribe"):
             if header_map.get(hdr):
                 proper = "-".join(part.capitalize() for part in hdr.split("-"))
                 m[proper] = header_map[hdr]
+
+        # MAPI importance when the original headers did not carry it.
+        if not m.get("Importance"):
+            imp = get_record_entry_int(msg, {PR_IMPORTANCE})
+            if imp == 2:
+                m["Importance"] = "High"
+                m["X-Priority"] = "1"
+            elif imp == 0:
+                m["Importance"] = "Low"
+                m["X-Priority"] = "5"
 
         if plain and html:
             m.set_content(plain, subtype="plain", charset="utf-8")
@@ -744,7 +987,7 @@ def export_contacts_folder(folder, output_dir: Path, stats: dict):
 def migrate_emails(folder, imap: IMAPClient | None, stats: dict, dry_run: bool,
                    extra_skips: set, contacts_dir: Path, calendar_dir: Path,
                    skip_emails: bool, skip_contacts: bool, skip_calendar: bool,
-                   path_str: str = ""):
+                   path_str: str = "", owner: str = ""):
 
     name = safe_str(folder, "name")
     current_path = f"{path_str}/{name}" if path_str else name
@@ -757,7 +1000,7 @@ def migrate_emails(folder, imap: IMAPClient | None, stats: dict, dry_run: bool,
             for i in range(folder.number_of_sub_folders):
                 sub = folder.get_sub_folder(i)
                 migrate_emails(sub, imap, stats, dry_run, extra_skips, contacts_dir, calendar_dir,
-                               skip_emails, skip_contacts, skip_calendar, current_path)
+                               skip_emails, skip_contacts, skip_calendar, current_path, owner)
         except Exception:
             pass
         return
@@ -772,6 +1015,9 @@ def migrate_emails(folder, imap: IMAPClient | None, stats: dict, dry_run: bool,
         return
 
     target = imap_folder_name(current_path)
+    # In Sent/Drafts the PST has no transport headers and the sender is stored
+    # as an Exchange X.500 address — the real sender is the mailbox owner.
+    default_sender = owner if target.split("/")[0] in SENT_SIDE_ROOTS else ""
     try:
         n_msg = folder.number_of_sub_messages
     except Exception:
@@ -798,7 +1044,7 @@ def migrate_emails(folder, imap: IMAPClient | None, stats: dict, dry_run: bool,
                     skipped += 1
                     continue
 
-                raw = msg_to_rfc822(msg)
+                raw = msg_to_rfc822(msg, default_sender)
                 if not raw:
                     errors += 1
                     stats["errors"] += 1
@@ -839,7 +1085,7 @@ def migrate_emails(folder, imap: IMAPClient | None, stats: dict, dry_run: bool,
         for i in range(folder.number_of_sub_folders):
             sub = folder.get_sub_folder(i)
             migrate_emails(sub, imap, stats, dry_run, extra_skips, contacts_dir, calendar_dir,
-                           skip_emails, skip_contacts, skip_calendar, current_path)
+                           skip_emails, skip_contacts, skip_calendar, current_path, owner)
     except Exception as e:
         log.warning(f"  sub-folder error in {current_path}: {e}")
 
@@ -861,8 +1107,13 @@ def main():
     p.add_argument("--skip-calendar", action="store_true")
     p.add_argument("--skip-folder", action="append", default=[], metavar="NAME")
     p.add_argument("--no-delete-existing", action="store_true", help="Do not delete same Message-ID before APPEND")
+    p.add_argument("--owner", default="",
+                   help="Mailbox owner address used as From for Sent/Drafts items whose "
+                        "sender is only an Exchange X.500 address (default: --user)")
     p.add_argument("--debug", action="store_true")
     args = p.parse_args()
+
+    owner = args.owner or args.user
 
     if args.debug:
         log.setLevel(logging.DEBUG)
@@ -915,6 +1166,7 @@ def main():
                 args.skip_emails,
                 args.skip_contacts,
                 args.skip_calendar,
+                owner=owner,
             )
     except Exception as e:
         log.error(f"Error: {e}")

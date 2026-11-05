@@ -107,6 +107,40 @@ class TelegramGateway:
             raise RuntimeError(f"Telegram sendMessage failed: {data}")
 
         return data
+    def edit_message_reply_markup(
+        self,
+        chat_id: str | int,
+        message_id: int | str,
+        buttons: list[list[dict]] | None = None,
+    ) -> Dict[str, Any]:
+        """Replace (or clear, if buttons=None) a message's inline keyboard —
+        used after a Book Now tap resolves so the button reflects the real
+        outcome instead of sitting there looking tappable after a failure
+        (a second tap can't double-book since pending_hold is consumed
+        first, but a live-looking button after 'offer expired' is
+        confusing). Found live 2026-08-19: a stale Book Now button was
+        tapped again after the offer's price changed, producing the same
+        error a second time with no visible change to the button itself."""
+        if not self.token:
+            raise RuntimeError("Missing JARVIS_TELEGRAM_BOT_TOKEN")
+
+        payload = {
+            "chat_id": str(chat_id),
+            "message_id": str(message_id),
+            "reply_markup": json.dumps({"inline_keyboard": buttons} if buttons else {"inline_keyboard": []}),
+        }
+        req = urllib.request.Request(
+            self._api_url("editMessageReplyMarkup"),
+            data=urllib.parse.urlencode(payload).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram editMessageReplyMarkup failed: {data}")
+        return data
+
     def start_typing_loop(self, chat_id: str | int, stop_event: threading.Event, interval: float = 4.0) -> None:
         def _loop() -> None:
             while not stop_event.is_set():
@@ -611,6 +645,22 @@ class TelegramGateway:
                 self.send_message(chat_id, receipt_reply)
             return
 
+        # Image editing: only attempted when the caption reads as an edit
+        # instruction (see qwen_image.looks_like_edit_request) — everything
+        # else falls through to the existing generic describe+chat behavior
+        # unchanged. Wrapped defensively, same as receipt capture above.
+        try:
+            from skills.qwen_image import try_edit_image
+            edited_path = try_edit_image(image_b64, user_text)
+        except Exception as e:
+            print(f"[TELEGRAM] image edit attempt failed: {e}", flush=True)
+            edited_path = None
+        if edited_path:
+            if emit_event:
+                emit_event("telegram_in", "Image edited", {"chat_id": chat_id})
+            self.send_photo(chat_id, edited_path, caption=f"Edited: {user_text[:200]}")
+            return
+
         description = self._describe_image(image_b64, user_text)
         if not description:
             self.send_message(chat_id, "I received the photo but the vision server is unavailable right now.")
@@ -747,6 +797,130 @@ class TelegramGateway:
         except Exception as e:
             self.send_message(chat_id, f"⚠️ Failed to send skills: {e}")
 
+    def _try_hold_leg(self, leg: Dict[str, Any]) -> str:
+        """Attempt to hold one leg; if the offer is expired or Duffel rejects
+        it as stale (price/availability changed — common, offers are
+        short-lived), re-search the same route/dates for a fresh offer and
+        retry once instead of just reporting failure. Found live 2026-08-19:
+        a real Book Now tap hit exactly this ("price_changed", 422) and the
+        old behavior was a dead end — "it can no longer be booked" with no
+        attempt to just find the flight again."""
+        from skills.duffel_flights import create_hold_order, create_links_session, search_flights
+
+        def _hold(offer_id: str, passenger_ids: list, trip: str, refreshed: bool) -> str:
+            result = create_hold_order(offer_id, passenger_ids)
+            link = result.get("dashboard_url") or "https://dashboard.duffel.com"
+            prefix = "📌 Held (re-found a fresh offer — the original had expired): " if refreshed else "📌 Held: "
+            return (
+                f"{prefix}{trip}\n"
+                f"Booking ref: {result.get('booking_reference')}\n"
+                f"Price locked: {result.get('total_amount')} {result.get('total_currency')}\n"
+                f"Pay by: {result.get('payment_required_by')}\n"
+                f"Open {link} to pay."
+            )
+
+        def _links_fallback(reason: str) -> str:
+            # Last resort when the automatic hold-and-retry couldn't land a
+            # bookable offer (this route's Duffel data proved volatile
+            # enough that even a freshly re-searched offer went stale
+            # immediately — found live 2026-08-20, both the original hold
+            # AND the retry hit "price_changed" back to back). A Links URL
+            # starts a fresh Duffel-hosted search+checkout instead of
+            # trying to reuse any specific offer, so it sidesteps the same
+            # staleness problem entirely.
+            trip = leg.get("trip", "")
+            try:
+                url = create_links_session(reference=trip or "flight-booking")
+            except Exception as e:
+                url = ""
+                reason = f"{reason}. Tried a booking link too, but that also failed: {e}"
+            if url:
+                return f"❌ {trip} — {reason}. This route's prices are moving fast — book directly instead: {url}"
+            return f"❌ {trip} — {reason}. Couldn't get a booking link either — try searching again in a moment."
+
+        def _refresh_and_retry(reason: str) -> str:
+            origin = leg.get("origin")
+            destination = leg.get("destination")
+            depart_date = leg.get("depart_date")
+            if not (origin and destination and depart_date):
+                return _links_fallback(f"{reason}, and no route/date on file to search again")
+            try:
+                offers = search_flights(
+                    origin, destination, depart_date,
+                    return_date=leg.get("return_date"),
+                    cabin_class=leg.get("cabin_class") or "economy",
+                )
+            except Exception as e:
+                return _links_fallback(f"{reason}. Tried a fresh search too, but it failed: {e}")
+
+            fresh = next(
+                (o for o in offers if o.get("holdable") and o.get("offer_id") and o.get("passenger_ids")),
+                None,
+            )
+            if not fresh:
+                return _links_fallback(f"{reason}. Searched again for the same route/dates, but nothing bookable came back")
+            try:
+                return _hold(fresh["offer_id"], fresh["passenger_ids"], leg.get("trip", ""), refreshed=True)
+            except Exception as e:
+                return _links_fallback(f"{reason}. Found a fresh offer but holding it also failed: {e}")
+
+        expires_at = leg.get("expires_at")
+        if expires_at:
+            from datetime import datetime, timezone
+            try:
+                if datetime.now(timezone.utc) > datetime.fromisoformat(expires_at.replace("Z", "+00:00")):
+                    return _refresh_and_retry(f"that offer expired ({expires_at})")
+            except Exception:
+                pass  # unparseable timestamp — fall through to Duffel's own check
+
+        try:
+            return _hold(leg["offer_id"], leg["passenger_ids"], leg.get("trip", ""), refreshed=False)
+        except Exception as e:
+            return _refresh_and_retry(f"booking failed ({e})")
+
+    def _resolve_book_now(self, task_id: str) -> str:
+        """Handle a 'book:<task_id>' callback — read the pending_hold state
+        a flight_monitor or combo-search task left behind and hold each leg
+        (1 for a simple fare, 2 for a split-one-way combo — Duffel books per
+        offer, so a combo is genuinely two independent orders), re-searching
+        and retrying once per leg if the original offer is stale (see
+        _try_hold_leg). Clears pending_hold before attempting so a
+        double-tap can't double-book, even if a leg then fails. Telegram
+        can't fire a callback and open a URL in one tap, so success replies
+        with dashboard links to open and finish paying separately."""
+        tasks_path = self.vault_dir / ".jarvis" / "tasks" / "tasks.json"
+        try:
+            tasks = json.loads(tasks_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return f"Couldn't read monitor state: {e}"
+
+        task = next((t for t in tasks if t.get("id") == task_id), None)
+        if task is None:
+            return f"Monitor {task_id} not found (may have been removed)."
+
+        pending = (task.get("state") or {}).get("pending_hold")
+        legs = (pending or {}).get("legs") or []
+        if not legs:
+            return "This offer is no longer available to book (already used, or expired)."
+
+        # Consume it now so a second tap can't create duplicate orders, even
+        # if a leg then fails below.
+        task["state"]["pending_hold"] = None
+        tasks_path.write_text(json.dumps(tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        blocks = [self._try_hold_leg(leg) for leg in legs]
+
+        if len(legs) > 1:
+            blocks.append(
+                "\nThis was a two-leg combo — each is a separate booking/payment, "
+                "even if one above failed."
+            )
+        blocks.append(
+            "\nI can't collect card details myself (Duffel requires their own "
+            "hosted payment form)."
+        )
+        return "\n\n".join(blocks)
+
     def poll_forever(
         self,
         handle_message: Callable[[str, Dict[str, Any]], str],
@@ -769,6 +943,12 @@ class TelegramGateway:
 
                         if callback_id:
                             self.answer_callback_query(callback_id, "Received")
+
+                        # Inert label left behind by edit_message_reply_markup
+                        # once a Book Now button has already been resolved —
+                        # not a real command, don't hand it to the LLM.
+                        if data == "noop":
+                            continue
 
                         if emit_event:
                             emit_event(
@@ -816,6 +996,38 @@ class TelegramGateway:
                                 reply = f"User approval handling failed: {e}"
                             if reply:
                                 self.send_message(chat_id, reply)
+                            continue
+
+                        # Flight-monitor Book Now button (book:<task_id>) —
+                        # resolves directly, never through the LLM (real order creation).
+                        if chat_id and data.startswith("book:"):
+                            try:
+                                task_id = data.split(":", 1)[1]
+                                reply = self._resolve_book_now(task_id)
+                            except Exception as e:
+                                reply = f"Booking failed: {e}"
+                            if reply:
+                                self.send_message(chat_id, reply)
+                            # Update the original button so it reflects the
+                            # real outcome instead of sitting there looking
+                            # tappable — a second tap can't double-book
+                            # (pending_hold is consumed first) but silently
+                            # leaving a live-looking button after a failure
+                            # just invites a confusing repeat attempt.
+                            message_id = message.get("message_id")
+                            if message_id is not None:
+                                failed = any(
+                                    marker in reply
+                                    for marker in ("❌", "expired", "no longer available", "Couldn't read")
+                                )
+                                label = "❌ Offer no longer available" if failed else "✅ Booking requested"
+                                try:
+                                    self.edit_message_reply_markup(
+                                        chat_id, message_id,
+                                        buttons=[[{"text": label, "callback_data": "noop"}]],
+                                    )
+                                except Exception as e:
+                                    print(f"[TELEGRAM] couldn't update Book Now button: {e}")
                             continue
 
                         if chat_id and data:

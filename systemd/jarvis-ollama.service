@@ -5,6 +5,8 @@ After=network.target
 
 [Service]
 Environment=OLLAMA_MODELS=/mnt/e/ollama_models
+# Warm-but-evictable default; -1 (Forever) pins models and wedges the GPU.
+Environment=OLLAMA_KEEP_ALIVE=30m
 ExecStart=/usr/local/bin/ollama serve
 Restart=always
 RestartSec=3

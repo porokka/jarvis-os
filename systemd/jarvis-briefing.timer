@@ -1,0 +1,10 @@
+[Unit]
+Description=JARVIS morning briefing at 07:30 (fires on wake if WSL was asleep)
+
+[Timer]
+OnCalendar=*-*-* 07:30:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

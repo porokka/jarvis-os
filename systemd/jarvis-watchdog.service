@@ -1,0 +1,16 @@
+[Unit]
+Description=JARVIS Watchdog (heartbeat + service health, alerts Telegram on state change)
+After=jarvis-react.service jarvis-redis.service
+Wants=jarvis-react.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/e/coding/jarvis-os
+EnvironmentFile=-/mnt/e/coding/jarvis-os/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /mnt/e/coding/jarvis-os/scripts/watchdog.py
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=jarvis.target

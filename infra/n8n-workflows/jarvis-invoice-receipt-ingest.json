@@ -1,0 +1,217 @@
+{
+  "id": "JarvisInvRcpt01",
+  "name": "JARVIS — Invoice/Receipt Ingest (poro-it)",
+  "meta": {
+    "description": "Watches the business mailbox for email attachments (image or PDF). Images -> local Gemma vision extraction (same prompt as the Telegram receipt-capture flow). PDFs -> ExtractFromFile text extraction -> text-only Ollama extraction (most real invoices are text PDFs, not scans). Both converge on POST /api/receipt-drafts (X-Receipt-Ingest-Key), then a task is queued via /api/events to fire skills/raamat.py's notify_pending_receipt() -> the existing Telegram approve/reject flow. Nothing reaches the ledger without human approval (Raamat's own safety model)."
+  },
+  "settings": {"executionOrder": "v1", "saveDataSuccessExecution": "all", "saveManualExecutions": true},
+  "nodes": [
+    {
+      "id": "n01-imap-trigger",
+      "name": "IMAP poro-it (attachments)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [-200, 0],
+      "credentials": {"imap": {"id": "xpVHsrlvI3kRWhBC", "name": "titan-poro-it (IMAP)"}},
+      "parameters": {
+        "format": "resolved",
+        "postProcessAction": "read",
+        "options": {
+          "downloadAttachments": true,
+          "dataPropertyAttachmentsPrefixName": "attachment_",
+          "forceReconnect": 1,
+          "customEmailConfig": "__CUSTOM_EMAIL_CONFIG__"
+        }
+      }
+    },
+    {
+      "id": "n02-fanout",
+      "name": "Fan Out Attachments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [60, 0],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const out = [];\nfor (const item of $input.all()) {\n  const m = item.json;\n  let from = 'unknown';\n  if (m.from) {\n    if (typeof m.from === 'string') from = m.from;\n    else if (m.from.text) from = m.from.text;\n    else if (m.from.value && m.from.value[0]) from = m.from.value[0].address;\n  }\n  const subject = m.subject || '(no subject)';\n  const date = m.date || new Date().toISOString();\n  const binary = item.binary || {};\n  for (const key of Object.keys(binary)) {\n    if (!key.startsWith('attachment_')) continue;\n    const b = binary[key];\n    const mime = (b.mimeType || '').toLowerCase();\n    let kind = null;\n    if (mime.startsWith('image/')) kind = 'image';\n    else if (mime === 'application/pdf') kind = 'pdf';\n    if (!kind) continue;\n    out.push({ json: { from, subject, date, filename: b.fileName || key, mimeType: mime, kind }, binary: { data: b } });\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "n03-filter-images",
+      "name": "Filter Images",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, -140],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return $input.all().filter(i => i.json.kind === 'image');"
+      }
+    },
+    {
+      "id": "n04-build-vision-req",
+      "name": "Build Vision Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [560, -140],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const prompt = \"This image is a purchase receipt or invoice. Extract these fields and respond with ONLY a JSON object, no other text, no markdown fences:\\n\" +\n  '{\"vendor\": string or null, \"date\": \"YYYY-MM-DD\" or null, \"total\": number or null, \"currency\": 3-letter code (default EUR), \"tax_amount\": number or null, \"tax_rate_percent\": number or null}\\n' +\n  \"If a field isn't visible or legible, use null for it. Do not guess.\";\nconst items = $input.all();\nconst out = [];\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const buffer = await this.helpers.getBinaryDataBuffer(i, 'data');\n  const b64 = buffer.toString('base64');\n  const mimeType = item.binary.data.mimeType;\n  const body = {\n    model: 'gemma',\n    messages: [{ role: 'user', content: [\n      { type: 'image_url', image_url: { url: `data:${mimeType};base64,${b64}` } },\n      { type: 'text', text: prompt },\n    ]}],\n    temperature: 0.1,\n    stream: false,\n  };\n  out.push({ json: { ...item.json, requestBody: body } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "n05-call-vision",
+      "name": "Call Vision Model",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [800, -140],
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.containers.internal:8091/v1/chat/completions",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.requestBody) }}",
+        "options": {"timeout": 90000}
+      }
+    },
+    {
+      "id": "n06-parse-vision",
+      "name": "Parse Vision Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1040, -140],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "let fields = {};\ntry {\n  const content = ($json.choices && $json.choices[0] && $json.choices[0].message && $json.choices[0].message.content) || '';\n  const m = content.match(/\\{[\\s\\S]*\\}/);\n  if (m) fields = JSON.parse(m[0]);\n} catch (e) { fields = {}; }\nreturn { json: { source: 'image_vision', vendor: fields.vendor || null, date: fields.date || null, total: fields.total ?? null, currency: fields.currency || 'EUR', tax_amount: fields.tax_amount ?? null, tax_rate_percent: fields.tax_rate_percent ?? null } };"
+      }
+    },
+    {
+      "id": "n07-filter-pdfs",
+      "name": "Filter PDFs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 140],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return $input.all().filter(i => i.json.kind === 'pdf');"
+      }
+    },
+    {
+      "id": "n08-extract-pdf",
+      "name": "Extract PDF Text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [560, 140],
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "data",
+        "options": {"joinPages": true, "keepSource": "json"}
+      }
+    },
+    {
+      "id": "n09-build-text-req",
+      "name": "Build Text LLM Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 140],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const pdfText = ($json.text || ($json.pdf && $json.pdf.text) || '').slice(0, 6000);\nconst prompt = \"The following is text extracted from a purchase invoice or receipt PDF. Extract these fields and respond with ONLY a JSON object, no other text, no markdown fences:\\n\" +\n  '{\"vendor\": string or null, \"date\": \"YYYY-MM-DD\" or null, \"total\": number or null, \"currency\": 3-letter code (default EUR), \"tax_amount\": number or null, \"tax_rate_percent\": number or null}\\n' +\n  \"If a field is not present, use null for it. Do not guess.\\n\\nDOCUMENT TEXT:\\n\" + pdfText;\nconst body = { model: 'gemma', messages: [{ role: 'user', content: prompt }], temperature: 0.1, stream: false };\nreturn { json: { ...$json, requestBody: body } };"
+      }
+    },
+    {
+      "id": "n10-call-text-model",
+      "name": "Call Text Model",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1040, 140],
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.containers.internal:8091/v1/chat/completions",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.requestBody) }}",
+        "options": {"timeout": 90000}
+      }
+    },
+    {
+      "id": "n11-parse-text",
+      "name": "Parse Text Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1280, 140],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "let fields = {};\ntry {\n  const content = ($json.choices && $json.choices[0] && $json.choices[0].message && $json.choices[0].message.content) || '';\n  const m = content.match(/\\{[\\s\\S]*\\}/);\n  if (m) fields = JSON.parse(m[0]);\n} catch (e) { fields = {}; }\nreturn { json: { source: 'pdf_text', vendor: fields.vendor || null, date: fields.date || null, total: fields.total ?? null, currency: fields.currency || 'EUR', tax_amount: fields.tax_amount ?? null, tax_rate_percent: fields.tax_rate_percent ?? null } };"
+      }
+    },
+    {
+      "id": "n12-merge",
+      "name": "Merge Branches",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1520, 0],
+      "parameters": {"mode": "append", "numberInputs": 2}
+    },
+    {
+      "id": "n13-build-ingest",
+      "name": "Filter Valid + Build Ingest Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 0],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const TENANT_ID = '__RAAMAT_TENANT_ID__';\nconst out = [];\nfor (const item of $input.all()) {\n  const f = item.json;\n  if (f.total === null && !f.vendor) continue;\n  const body = {\n    tenantId: TENANT_ID,\n    sourceChannel: 'email',\n    extractedCurrency: f.currency || 'EUR',\n  };\n  if (f.vendor) body.extractedVendor = String(f.vendor);\n  if (f.date) body.extractedDate = String(f.date);\n  if (f.total !== null && f.total !== undefined) body.extractedTotal = String(f.total);\n  if (f.tax_amount !== null && f.tax_amount !== undefined) body.extractedTaxAmount = String(f.tax_amount);\n  if (f.tax_rate_percent !== null && f.tax_rate_percent !== undefined) body.extractedTaxRatePercent = String(f.tax_rate_percent);\n  body.extractedRaw = f;\n  out.push({ json: body });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "n14-post-draft",
+      "name": "POST Receipt Draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "__RAAMAT_API_URL__/api/receipt-drafts",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "sendHeaders": true,
+        "headerParameters": {"parameters": [{"name": "X-Receipt-Ingest-Key", "value": "__RECEIPT_INGEST_KEY__"}]},
+        "options": {"timeout": 20000}
+      }
+    },
+    {
+      "id": "n15-notify-task",
+      "name": "Notify Jarvis Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.containers.internal:7900/api/events",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'receipt_captured', source: 'n8n', message: 'New receipt draft from email: ' + ($json.data && $json.data.extractedVendor || 'unknown'), task: 'notify pending Raamat receipt draft', skill: 'raamat', tool: 'raamat_notify_pending_receipt', args: { receipt: $json.data, tenant_id: '__RAAMAT_TENANT_ID__' } }) }}",
+        "options": {"timeout": 15000}
+      }
+    }
+  ],
+  "connections": {
+    "IMAP poro-it (attachments)": {"main": [[{"node": "Fan Out Attachments", "type": "main", "index": 0}]]},
+    "Fan Out Attachments": {"main": [[
+      {"node": "Filter Images", "type": "main", "index": 0},
+      {"node": "Filter PDFs", "type": "main", "index": 0}
+    ]]},
+    "Filter Images": {"main": [[{"node": "Build Vision Request", "type": "main", "index": 0}]]},
+    "Build Vision Request": {"main": [[{"node": "Call Vision Model", "type": "main", "index": 0}]]},
+    "Call Vision Model": {"main": [[{"node": "Parse Vision Result", "type": "main", "index": 0}]]},
+    "Parse Vision Result": {"main": [[{"node": "Merge Branches", "type": "main", "index": 0}]]},
+    "Filter PDFs": {"main": [[{"node": "Extract PDF Text", "type": "main", "index": 0}]]},
+    "Extract PDF Text": {"main": [[{"node": "Build Text LLM Request", "type": "main", "index": 0}]]},
+    "Build Text LLM Request": {"main": [[{"node": "Call Text Model", "type": "main", "index": 0}]]},
+    "Call Text Model": {"main": [[{"node": "Parse Text Result", "type": "main", "index": 0}]]},
+    "Parse Text Result": {"main": [[{"node": "Merge Branches", "type": "main", "index": 1}]]},
+    "Merge Branches": {"main": [[{"node": "Filter Valid + Build Ingest Body", "type": "main", "index": 0}]]},
+    "Filter Valid + Build Ingest Body": {"main": [[{"node": "POST Receipt Draft", "type": "main", "index": 0}]]},
+    "POST Receipt Draft": {"main": [[{"node": "Notify Jarvis Task", "type": "main", "index": 0}]]}
+  }
+}
