@@ -29,6 +29,7 @@ Return from route():
 import json
 import os
 import requests
+from datetime import datetime
 from pathlib import Path
 from qdrant_client import QdrantClient
 
@@ -54,9 +55,20 @@ FAST_MODEL     = "gemma4:4b"   # label only — llama.cpp serves whatever is loa
 
 QDRANT_HOST  = "127.0.0.1"
 QDRANT_PORT  = 6333
-# jarvis_lessons: distilled nightly by reflection_daemon.py — retrieved
-# alongside normal memory, ranked by similarity × lesson strength.
-QDRANT_COLS  = ["jarvis_sessions", "jarvis_memory", "jarvis_lessons"]
+# jarvis_ai_study: distilled nightly by ai_study_agent.py (2-8am window).
+QDRANT_COLS  = ["jarvis_sessions", "jarvis_memory", "jarvis_ai_study"]
+# jarvis_lessons (distilled nightly by reflection_daemon.py) is NOT in
+# QDRANT_COLS: it's fetched on EVERY request by fetch_reflexes() and injected
+# as its own block, instead of only when classify() decides to remember and
+# then competing with general memory for TOP_K. See the vault's
+# Projects/OperationJarvis/reflex-memory-design.md (step 1).
+REFLEX_COL          = "jarvis_lessons"
+REFLEX_TOP_K        = 3
+# Raw cosine (nomic-embed-text). Calibrated 2026-10-22 on the live 149
+# lessons: relevant hits 0.60-0.72, unrelated 0.46-0.54 ("hello", "play radio").
+REFLEX_SIM_MIN      = float(os.environ.get("JARVIS_REFLEX_SIM_MIN", "0.60"))
+# Skip lessons that decayed close to the prune floor (0.15).
+REFLEX_STRENGTH_MIN = 0.3
 OBSIDIAN_DIR = Path("/mnt/d/Jarvis_vault")
 CHAT_LOG_PATH = Path("/mnt/d/Jarvis_vault/chat_log.jsonl")
 TOP_K        = 5
@@ -150,6 +162,10 @@ def _empty_live() -> dict:
         "memory_confidence":      0.0,
         "args":                   {},
         "memory_types":           [],
+        "hard_constraints":       [],
+        "soft_preferences":       [],
+        "candidates":             [],
+        "time_window":            {},
     }
 
 # ---------------------------------------------------------------------------
@@ -205,6 +221,28 @@ chat_confidence       — 0.0–1.0, how confident this is a pure chat response
 escalation_confidence — 0.0–1.0, how likely this needs escalation to bigger model
 execute_confidence    — 0.0–1.0, how confident a tool should be executed now
 
+─── CONSTRAINT FIELDS (action=deep_agent only) ──────────────────────────────
+
+Only fill these when action=deep_agent AND the request has actual constraints
+or candidates to compare (a search/comparison task). Leave all four empty
+([]/{}) for everything else — plain chat, direct tool calls, code requests.
+This is a structured extraction of what's already in the message, not new
+information: don't infer a constraint the user didn't state.
+
+candidates        — list of the things being evaluated, as the user stated
+                     them (free text — resolving "south of Europe" into
+                     actual cities is the agent's job, not yours), e.g.
+                     ["south of europe", "alicante", "dubai"]
+hard_constraints  — list of {"field": str, "operator": "<"|"<="|">"|">="|"==",
+                     "value": number|string, "unit": str (optional)} — things
+                     that MUST hold, e.g.
+                     [{"field": "temperature", "operator": "<", "value": 30, "unit": "C"}]
+soft_preferences  — list of {"field": str, "goal": "minimize"|"maximize"} —
+                     things to optimize among survivors, never to exclude, e.g.
+                     [{"field": "price", "goal": "minimize"}]
+time_window       — {"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"} if the user
+                     gave a date range, else {}
+
 ─── MEMORY FIELDS ───────────────────────────────────────────────────────────
 
 need_memory        — true | false
@@ -259,10 +297,15 @@ Respond ONLY with valid JSON, no explanation, no markdown fences:
   "memory_types": [
     {"type": "qdrant",   "reason": "past project decisions may be stored"},
     {"type": "obsidian", "reason": "project plans likely in vault"}
-  ]
+  ],
+  "candidates":            [],
+  "hard_constraints":      [],
+  "soft_preferences":      [],
+  "time_window":           {}
 }
 
 If need_memory is false, memory_types must be [].
+If action is not deep_agent, candidates/hard_constraints/soft_preferences/time_window must be [] / {}.
 """
 
 
@@ -333,13 +376,69 @@ _AMBIGUOUS_PATTERNS = {
         and len(t) < 20
         and t not in _STANDALONE
     ),
+
+    # short-ish messages that reference something without naming it — "get
+    # the link", "book it", "how much was that" — need the prior turn to
+    # even parse. Length-capped so this doesn't fire on long, self-contained
+    # sentences that happen to use "it"/"that" as ordinary grammar.
+    "referential": lambda t: (
+        len(t.split()) <= 10
+        and any(
+            phrase in f" {t} "
+            for phrase in (
+                " it ", " that ", " this ", " those ", " them ",
+                " the link", " the one", " the first", " the second",
+                " the last", " the price", " the flight", " the trip",
+                " the option", " that one", " that flight", " that price",
+            )
+        )
+    ),
+
+    # explicit backreference to an earlier turn without repeating it — "same
+    # data as I asked last", "same as before", "like last time", "as I said
+    # earlier". Distinct from "referential": no pronoun needed, the whole
+    # point is the message names the reference-ness directly. Found live
+    # 2026-08-20 — "Same data as i asked last" matched none of the existing
+    # patterns and got "I don't have access to previous conversations" even
+    # though the actual data was sitting right there in working memory.
+    "backreference": lambda t: any(
+        phrase in t
+        for phrase in (
+            "same as", "same data", "same as before", "same as last",
+            "as before", "as last time", "as i asked", "as i said",
+            "as i mentioned", "like before", "like last time",
+            "what i asked", "what i said before",
+        )
+    ),
 }
 
 
-def classify(user_input: str, recent_turns: list[str] | None = None) -> dict:
+def is_ambiguous_followup(text: str) -> bool:
+    """True if `text` matches any deterministic follow-up pattern — see
+    _AMBIGUOUS_PATTERNS. Used by classify() to force need_memory=True
+    regardless of what the fast classify model itself decided; that model
+    is small and fast specifically because it skips careful reasoning, so a
+    short context-dependent message ("get the link", "book it") is exactly
+    the case it's most likely to misjudge on its own. Found live 2026-08-19:
+    a "get the link" follow-up got routed to the code planner instead of
+    continuing the flight-search conversation — need_memory should have
+    been forced true and wasn't, because these patterns were defined but
+    never actually wired into classify()."""
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    return any(check(t) for check in _AMBIGUOUS_PATTERNS.values())
+
+
+def classify(user_input: str, recent_turns: list[str] | None = None,
+             reflex_block: str = "") -> dict:
     """
     Pass 1 — single LLM call that replaces both live_model and old classify().
     Returns full live_model schema + memory_types.
+
+    reflex_block: format_reflexes() output — the fast model makes the routing
+    decision and writes the chat_only reply, so learned lessons (most failure
+    patterns are misroutes) have to reach it here, not only the planner.
     """
     # Always inject Redis working memory so Gemma has conversation context
     # for every call — short replies, follow-ups, and fresh requests alike.
@@ -358,7 +457,17 @@ def classify(user_input: str, recent_turns: list[str] | None = None) -> dict:
     if recent_turns:
         context = "Recent conversation:\n" + "\n".join(recent_turns[-6:]) + "\n\n"
 
-    result = _llama(f"{context}User message: {user_input}", CLASSIFY_SYSTEM)
+    # Without this, a relative date ("24.8", "next week") or time_window
+    # extraction defaults to a stale training-data year. Found live
+    # 2026-08-18: a flight search failed twice against the API's "past date"
+    # validation before landing on the right year — traced back to both this
+    # classify step AND the agent loop lacking today's date (fixed there too,
+    # agent_loop_core.py).
+    today_line = f"Today's date: {datetime.now().strftime('%Y-%m-%d')}\n\n"
+
+    reflexes = f"{reflex_block}\n\n" if reflex_block else ""
+
+    result = _llama(f"{today_line}{context}{reflexes}User message: {user_input}", CLASSIFY_SYSTEM)
     parsed = _parse_json(result)
 
     if not parsed:
@@ -377,6 +486,26 @@ def classify(user_input: str, recent_turns: list[str] | None = None) -> dict:
     defaults = _empty_live()
     for k, v in defaults.items():
         parsed.setdefault(k, v)
+
+    # Deterministic follow-up override — the classify model is small/fast
+    # specifically because it skips careful reasoning, so it's the most
+    # likely place for a short context-dependent message ("get the link",
+    # "book it") to get misjudged (e.g. routed to code/planner instead of
+    # continuing the conversation). Force memory retrieval regardless of
+    # what the LLM decided; leave action/route alone since correcting those
+    # needs actual understanding this deterministic check can't provide —
+    # but with recent_chat/chat_log guaranteed present, the model doing the
+    # actual answering has what it needs to self-correct.
+    if is_ambiguous_followup(user_input) or is_correction(user_input):
+        parsed["need_memory"] = True
+        parsed["memory_confidence"] = max(float(parsed.get("memory_confidence") or 0), 0.7)
+        memory_types = parsed.get("memory_types") or []
+        present = {m.get("type") for m in memory_types if isinstance(m, dict)}
+        if "recent_chat" not in present:
+            memory_types.append({"type": "recent_chat", "reason": "short follow-up needs prior turn"})
+        if "chat_log" not in present:
+            memory_types.append({"type": "chat_log", "reason": "short follow-up needs prior turn"})
+        parsed["memory_types"] = memory_types
 
     return parsed
 
@@ -525,16 +654,9 @@ def fetch_qdrant(query: str, top_k: int = TOP_K) -> list[dict]:
                     with_payload=True
                 )
             for h in hits:
-                sim = h.score
-                # Lessons carry a reinforcement score (0.15..2.0) maintained
-                # by the reflection daemon — weight similarity by strength so
-                # a 5×-confirmed lesson outranks a decayed one-off.
-                if col == "jarvis_lessons":
-                    strength = float(h.payload.get("score", 1.0) or 1.0)
-                    sim = sim * (0.6 + 0.2 * min(strength, 2.0))
                 results.append({
-                    "type":   "lesson" if col == "jarvis_lessons" else "qdrant",
-                    "score":  round(sim, 3),
+                    "type":   "qdrant",
+                    "score":  round(h.score, 3),
                     "source": h.payload.get("source", col),
                     "text":   h.payload.get("text", h.payload.get("lesson", "")),
                     "task":   h.payload.get("task", ""),
@@ -544,6 +666,64 @@ def fetch_qdrant(query: str, top_k: int = TOP_K) -> list[dict]:
             print(f"[MEMORY] Qdrant error ({col}): {e}")
     results.sort(key=lambda x: x["score"], reverse=True)
     return results[:top_k]
+
+
+def fetch_reflexes(query: str) -> list[dict]:
+    """Learned lessons relevant to this request — runs on EVERY request,
+    regardless of need_memory. Filtered on raw similarity (so a strong but
+    unrelated lesson can't sneak in), then ranked by similarity × strength so
+    a lesson confirmed many times outranks a decayed one-off. Never raises."""
+    embedding = _embed(query)
+    if not embedding:
+        return []
+    try:
+        q = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT)
+        try:
+            hits = q.query_points(
+                collection_name=REFLEX_COL,
+                query=embedding,
+                limit=REFLEX_TOP_K * 3,
+                score_threshold=REFLEX_SIM_MIN,
+                with_payload=True
+            ).points
+        except AttributeError:
+            hits = q.search(
+                collection_name=REFLEX_COL,
+                query_vector=embedding,
+                limit=REFLEX_TOP_K * 3,
+                score_threshold=REFLEX_SIM_MIN,
+                with_payload=True
+            )
+    except Exception as e:
+        print(f"[MEMORY] reflex fetch error: {e}")
+        return []
+
+    reflexes = []
+    for h in hits:
+        strength = float(h.payload.get("score", 1.0) or 1.0)
+        if strength < REFLEX_STRENGTH_MIN:
+            continue
+        reflexes.append({
+            "lesson":   h.payload.get("lesson") or h.payload.get("text", ""),
+            "type":     h.payload.get("type", "preference"),
+            "sim":      round(h.score, 3),
+            "strength": round(strength, 2),
+            "rank":     h.score * (0.6 + 0.2 * min(strength, 2.0)),
+        })
+    reflexes.sort(key=lambda r: r["rank"], reverse=True)
+    return reflexes[:REFLEX_TOP_K]
+
+
+def format_reflexes(reflexes: list[dict]) -> str:
+    """Render reflexes as a short, non-optional prompt block ("" if none)."""
+    if not reflexes:
+        return ""
+    lines = [f"- [{r['type']}] {r['lesson']}" for r in reflexes]
+    return (
+        "LEARNED REFLEXES (lessons from past mistakes and confirmed preferences "
+        "— apply them when relevant; the user's explicit request still wins):\n"
+        + "\n".join(lines)
+    )
 
 
 def fetch_chat_log(query: str, max_results: int = 5) -> list[dict]:
@@ -736,9 +916,56 @@ def _log_interaction(user_input: str, result: dict) -> None:
         pass
 
 
+_CORRECTION_STARTS = (
+    "no,", "no ", "nope", "wrong", "that's wrong", "thats wrong",
+    "not that", "not what i", "i meant", "no i mean", "no, i mean",
+    "incorrect", "that's not", "thats not",
+)
+
+
+def is_correction(text: str) -> bool:
+    """True if `text` reads as the user correcting Jarvis's PREVIOUS reply
+    (\"No, that's wrong\", \"No coding, refer to your travel search\") rather
+    than a fresh request. Used to log these distinctly from ordinary chat so
+    the nightly reflection pass (reflection_daemon.py) can actually see
+    \"here's a routing mistake that needed a manual correction\" instead of
+    it being indistinguishable from routine conversation. Requested live
+    2026-08-19 after a night of exactly this pattern — Jarvis misrouting a
+    follow-up, the user having to manually redirect it back on track."""
+    t = (text or "").strip().lower()
+    return t.startswith(_CORRECTION_STARTS)
+
+
+def _log_correction(user_input: str, recent_turns: list[str] | None) -> None:
+    """Push a distinctly-tagged correction event to jarvis:log:<date> — same
+    key reflection_daemon.py already reads nightly, just tagged so a
+    misrouting-and-fix sequence is easy to distill into a failure_pattern
+    lesson instead of being buried as ordinary chat."""
+    if not _REDIS_OK or _redis_client is None:
+        return
+    try:
+        from datetime import datetime as _dt
+        now = _dt.now()
+        key = f"jarvis:log:{now.strftime('%Y-%m-%d')}"
+        prior = (recent_turns or [])[-2:]  # last user+assistant turn being corrected
+        _redis_client.rpush(key, json.dumps({
+            "ts": now.strftime("%Y-%m-%dT%H:%M:%S"),
+            "kind": "correction",
+            "user": user_input[:300],
+            "action": "user corrected Jarvis's previous reply",
+            "outcome": "failure",
+            "detail": " | ".join(prior)[:500],
+        }))
+        _redis_client.expire(key, 7 * 86400)
+    except Exception:
+        pass
+
+
 def route(user_input: str, recent_turns: list[str] | None = None) -> tuple[dict, dict]:
     result, meta = _route_impl(user_input, recent_turns)
     _log_interaction(user_input, result)
+    if is_correction(user_input):
+        _log_correction(user_input, recent_turns)
     return result, meta
 
 
@@ -761,8 +988,15 @@ def _route_impl(user_input: str, recent_turns: list[str] | None = None) -> tuple
         meta   (dict) — routing metadata for logging
     """
 
+    # ── Pass 0: reflexes — always, before the routing decision ───────────
+    reflexes     = fetch_reflexes(user_input)
+    reflex_block = format_reflexes(reflexes)
+    if reflexes:
+        print(f"[ROUTER] reflexes: " + "; ".join(
+            f"{r['sim']}/{r['strength']} {r['lesson'][:60]}" for r in reflexes))
+
     # ── Pass 1: classify + live routing ──────────────────────────────────
-    classification = classify(user_input, recent_turns)
+    classification = classify(user_input, recent_turns, reflex_block)
 
     # Extract live_model fields
     result: dict = {
@@ -779,6 +1013,7 @@ def _route_impl(user_input: str, recent_turns: list[str] | None = None) -> tuple
         "memory_confidence":      classification.get("memory_confidence", 0.0),
         "args":                   classification.get("args", {}),
         "memory_context":         "",   # filled by passes 2-4 if needed
+        "reflexes":               reflex_block,
     }
 
     memory_types = classification.get("memory_types", [])
@@ -789,6 +1024,7 @@ def _route_impl(user_input: str, recent_turns: list[str] | None = None) -> tuple
         "action":     result["action"],
         "route":      result["route"],
         "need_memory": result["need_memory"],
+        "reflexes":   [r["lesson"] for r in reflexes],
     }
 
     # ── Tool dispatch path ────────────────────────────────────────────────

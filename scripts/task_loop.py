@@ -66,8 +66,46 @@ def default_tasks() -> list[dict[str, Any]]:
                 "model": "qwen3:14b",
             },
             "last_run": 0,
-        }
+        },
+        {
+            "id": "duffel_events_poll",
+            "type": "system",
+            "enabled": True,
+            "interval_seconds": 300,
+            "action": "duffel_events_poll",
+            "args": {},
+            "state": {},
+            "last_run": 0,
+        },
+        {
+            "id": "raamat_monthly_reconcile",
+            "type": "system",
+            "enabled": True,
+            "interval_seconds": 30 * 86400,
+            "action": "raamat_monthly_reconcile",
+            "args": {},
+            "state": {},
+            # Seeded to "now", not 0 — this task emails the accountant and
+            # inserts drafts into Raamat, so it shouldn't fire on the very
+            # next task_loop tick the first time it's seeded. First
+            # automatic run is ~30 days after whenever this deploys.
+            "last_run": now_ts(),
+        },
     ]
+
+
+def ensure_system_tasks(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Seed any missing built-in system tasks even when tasks.json already
+    exists from an earlier run (default_tasks() only runs on first boot)."""
+    existing_ids = {t.get("id") for t in tasks}
+    changed = False
+    for default in default_tasks():
+        if default["id"] not in existing_ids:
+            tasks.append(default)
+            changed = True
+    if changed:
+        save_tasks(tasks)
+    return tasks
 
 
 def load_tasks() -> list[dict[str, Any]]:
@@ -146,6 +184,76 @@ def _send_telegram(chat_id: str, text: str) -> None:
     TelegramGateway(vault_root()).send_message(chat_id, text)
 
 
+def run_duffel_events_poll(task: dict[str, Any]) -> str:
+    """Pull new Duffel webhook events from the relay (api.poro-it.com) and
+    alert Telegram. Outbound-only from here, so this is a pull rather than
+    the relay pushing inbound to jarvis-os (which has no public endpoint)."""
+    import urllib.request
+
+    base_url = os.environ.get("RELAY_BASE_URL", "https://api.poro-it.com").rstrip("/")
+    secret = os.environ.get("RELAY_SHARED_SECRET", "").strip()
+    if not secret:
+        return "skipped — RELAY_SHARED_SECRET not set"
+
+    state = task.setdefault("state", {})
+    since = float(state.get("last_event_ts", 0))
+
+    req = urllib.request.Request(
+        f"{base_url}/events?since={since}",
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.loads(resp.read())
+
+    events = payload.get("events", [])
+    if not events:
+        return "no new events"
+
+    max_ts = since
+    alerted = 0
+    for event in events:
+        max_ts = max(max_ts, float(event.get("received_at", 0)))
+        if event.get("type") == "ping.triggered":
+            continue
+        obj = (event.get("data") or {}).get("object", {})
+        order_id = obj.get("id", "") if isinstance(obj, dict) else ""
+        _send_telegram(
+            os.environ.get("JARVIS_TELEGRAM_CHAT_ID", "6987301428"),
+            f"✈️ Duffel event: {event.get('type', 'unknown')} ({order_id})",
+        )
+        alerted += 1
+
+    state["last_event_ts"] = max_ts
+    state["last_checked"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    return f"{len(events)} event(s), {alerted} alerted"
+
+
+def run_raamat_monthly_reconcile(task: dict[str, Any]) -> str:
+    """Monthly bank reconciliation: pull fresh LHV statements into Raamat,
+    match unmatched transactions against Sami's own inbox for receipts,
+    insert found ones as Raamat drafts, and email accountant + Sami a
+    report — see skills/raamat_reconcile.py for the actual pipeline. This
+    is just the scheduling wrapper (interval_seconds set at ~30 days in
+    default_tasks(); LHV ingest itself is dedup'd server-side, so a run
+    firing a few days early/late from calendar drift is harmless)."""
+    from skills.raamat_reconcile import reconcile_bank_transactions
+
+    accounting_to = os.environ.get("RECONCILE_ACCOUNTANT_EMAIL", "").strip()
+    cc = os.environ.get("RECONCILE_CC_EMAIL", "").strip()
+    if not accounting_to:
+        return "skipped — RECONCILE_ACCOUNTANT_EMAIL not set"
+
+    result = reconcile_bank_transactions(accounting_to=accounting_to, cc=cc, execute=True)
+
+    summary = (
+        f"📊 Monthly bank reconciliation sent to {accounting_to}\n"
+        f"{result['found_count']} found, {result['missing_count']} missing, "
+        f"{len(result.get('inserted_to_raamat', []))} inserted into Raamat as drafts"
+    )
+    _send_telegram(os.environ.get("JARVIS_TELEGRAM_CHAT_ID", "6987301428"), summary)
+    return summary
+
+
 def run_flight_monitor(task: dict[str, Any]) -> str:
     """Check cheapest fare via Duffel; alert Telegram when under max_price.
 
@@ -160,8 +268,13 @@ def run_flight_monitor(task: dict[str, Any]) -> str:
     depart_date = args["depart_date"]
     return_date = args.get("return_date")
     max_price = float(args.get("max_price", 0))
+    max_stops = args.get("max_stops")
+    airline = args.get("airline")
 
-    offer = cheapest_offer(origin, destination, depart_date, return_date=return_date)
+    offer = cheapest_offer(
+        origin, destination, depart_date, return_date=return_date,
+        max_stops=max_stops, airline=airline,
+    )
     if offer is None:
         return "no offers found"
 
@@ -182,18 +295,65 @@ def run_flight_monitor(task: dict[str, Any]) -> str:
         if return_date:
             trip += f" (return {return_date})"
         stops = "direct" if offer.get("stops") == 0 else f"{offer.get('stops')} stop(s)"
-        _notify(
-            args,
-            f"✈️ Fare alert: {trip}",
-            (
-                f"Now {price:.0f} {currency} ({offer.get('carrier', '?')}, {stops}) "
-                f"— your target was {max_price:.0f} {args.get('currency', currency)}."
-            ),
+        body = (
+            f"Now {price:.0f} {currency} ({offer.get('carrier', '?')}, {stops}) "
+            f"— your target was {max_price:.0f} {args.get('currency', currency)}."
         )
+
+        if str(args.get("notify", "telegram")).lower() == "email":
+            _notify(args, f"✈️ Fare alert: {trip}", body)
+        else:
+            _notify_flight_alert(task, args, trip, body, offer)
+
         state["last_notified_price"] = price
         return f"ALERT sent: {price:.0f} {currency}"
 
     return f"cheapest {price:.0f} {currency} (target {max_price:.0f} {args.get('currency', '')})"
+
+
+def _notify_flight_alert(
+    task: dict[str, Any], args: dict[str, Any], trip: str, body: str, offer: dict[str, Any],
+) -> None:
+    """Telegram alert with a single Book Now button.
+
+    Telegram can't fire a callback and open a URL in one tap, so when the
+    exact offer supports holding, Book Now runs the hold (resolved by the
+    'book:' callback in services/telegram_gateway.py) and the reply carries
+    a link to finish paying. Only when the offer can't be held at all does
+    Book Now fall back to a plain Duffel Links URL (generic search, not
+    tied to this offer — the only option left in that case)."""
+    from services.telegram_gateway import TelegramGateway
+
+    chat_id = str(args.get("notify_chat_id", "6987301428"))
+    text = f"✈️ Fare alert: {trip}\n{body}"
+
+    buttons: list[list[dict]] = []
+    if offer.get("holdable") and offer.get("offer_id") and offer.get("passenger_ids"):
+        state = task.setdefault("state", {})
+        state["pending_hold"] = {
+            "legs": [{
+                "offer_id": offer["offer_id"],
+                "passenger_ids": offer["passenger_ids"],
+                "expires_at": offer.get("expires_at"),
+                "trip": trip,
+            }],
+        }
+        buttons.append([{"text": "✅ Book Now", "callback_data": f"book:{task.get('id')}"}])
+    else:
+        from skills.duffel_flights import create_links_session
+        try:
+            url = create_links_session(reference=str(task.get("id", "flight")))
+            buttons.append([{"text": "✅ Book Now (search)", "url": url}])
+        except Exception as e:
+            text += f"\n\n(Book Now link unavailable: {e})"
+
+    try:
+        if buttons:
+            TelegramGateway(vault_root()).send_message_with_buttons(chat_id, text, buttons)
+        else:
+            TelegramGateway(vault_root()).send_message(chat_id, text)
+    except Exception:
+        _send_telegram(chat_id, text)  # last-resort plain send
 
 
 def _ollama_json(system: str, prompt: str, model: str = "qwen3:14b") -> dict[str, Any]:
@@ -304,6 +464,12 @@ def run_task(task: dict[str, Any]) -> str:
     if action == "condition_monitor":
         return run_condition_monitor(task)
 
+    if action == "duffel_events_poll":
+        return run_duffel_events_poll(task)
+
+    if action == "raamat_monthly_reconcile":
+        return run_raamat_monthly_reconcile(task)
+
     raise ValueError(f"Unknown task action: {action}")
 
 
@@ -313,7 +479,7 @@ def main() -> None:
     print(f"[TASK_LOOP] tasks={tasks_path()}")
 
     while True:
-        tasks = load_tasks()
+        tasks = ensure_system_tasks(load_tasks())
         ts = now_ts()
         changed = False
 

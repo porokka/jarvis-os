@@ -69,6 +69,7 @@ from services.communications_gateway import CommunicationsGateway
 from services.telegram_gateway import TelegramGateway
 from scripts.jarvis_history import make_plan_id, save_json, append_event, plan_dir
 from skills.loader import (  # type: ignore
+    get_all_constraint_validators,
     get_all_keywords,
     get_all_skill_meta,
     get_all_tool_map,
@@ -88,6 +89,15 @@ from scripts.model_config import (  # type: ignore
 # -----------------------------------------------------------------------------
 TELEGRAM_MAX_MESSAGE_CHARS = 3500
 TELEGRAM_NOTIFY_CHAT_ID = os.environ.get("JARVIS_TELEGRAM_CHAT_ID", "6987301428")
+
+# Tools that POST /api/tool may invoke directly, bypassing the ReAct loop.
+# Deliberately an allowlist: that endpoint runs a tool verbatim for cron-style
+# callers (n8n Schedule triggers), so it must never expose the whole TOOL_MAP.
+HTTP_TOOL_ALLOWLIST = {
+    t.strip() for t in os.environ.get(
+        "JARVIS_HTTP_TOOL_ALLOWLIST", "monitor_printer,espresso"
+    ).split(",") if t.strip()
+}
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 KOKORO_HOST = os.environ.get("KOKORO_HOST", "http://127.0.0.1:5100")
 KOKORO_TIMEOUT_SEC = int(os.environ.get("KOKORO_TIMEOUT_SEC", "5"))
@@ -483,6 +493,15 @@ def run_memory_router(user_text: str, messages: List[Dict[str, Any]]) -> Dict[st
     _safe_update_state(task=f"routing: {result.get('intent', 'unknown')}")
 
     return result
+
+
+def inject_reflexes(messages: List[Dict[str, Any]], live_result: Dict[str, Any], insert_at: int) -> None:
+    """Insert memory_router's LEARNED REFLEXES block as its own system message
+    — kept separate from the "optional background only" memory context so
+    lessons from past mistakes aren't demoted to hints."""
+    block = live_result.get("reflexes", "")
+    if block and block.strip():
+        messages.insert(insert_at, {"role": "system", "content": block})
 
 
 # -----------------------------------------------------------------------------
@@ -890,10 +909,13 @@ async def _run_live_ws(rfile, wfile) -> None:
                     "role": "system",
                     "content": (
                         "Memory context — optional background only. "
-                        "Do not change user intent based on memory.\n\n"
+                        "Do not change user intent based on memory. This IS "
+                        "the previous conversation — never claim you don't "
+                        "have access to it; that's what's below.\n\n"
                         + memory_ctx
                     ),
                 })
+            inject_reflexes(messages, live_result, 1)
 
             reply = live_result.get("speak", "") or ""
             route = live_result.get("route", "live")
@@ -1762,12 +1784,45 @@ def handle_live_router(
     If handled=False, caller should proceed to handle_full_pipeline.
     requested_route_override may override requested_route for the full pipeline.
     """
+    # Preserved for is_ambiguous_followup() checks below — user_text gets
+    # reassigned to live_transcript further down (the classifier's own
+    # cleaned-up rewrite of the message), which can silently strip the exact
+    # words ("that", "it", "for that") the follow-up check depends on. Found
+    # live 2026-08-19: a real "Run search on X for that" sometimes had its
+    # transcript cleaned to something that no longer read as a follow-up,
+    # letting a wrong action="code" classification through the guard below
+    # despite the ORIGINAL message clearly matching.
+    _raw_user_text = user_text
+
+    # ── Uncensored model opt-in ─────────────────────────────────────────────
+    # Must happen here, not just in handle_tool_pipeline — chat_only replies
+    # (the common case for a plain message) are fully resolved and returned
+    # inside THIS function via resolve_model(requested_model=requested_model,
+    # route="live"), never reaching the full pipeline at all. Found live
+    # 2026-08-16: a first attempt only patched handle_tool_pipeline and the
+    # opt-in silently never took effect for ordinary chat messages.
+    if not requested_model and is_uncensored_mode_requested(user_text):
+        uncensored_model = get_uncensored_model()
+        if uncensored_model:
+            requested_model = uncensored_model
+
     # ── Plan command short-circuit (bypasses memory_router entirely) ──────
     # "proceed PLAN-ID", "cancel PLAN-ID", "modify ...", bare "proceed" etc.
     # must always go straight to the code route without memory_router interference.
+    #
+    # Must be BARE (the whole message, optionally + a PLAN-ID) — matching
+    # only the first word let "Run search on Alicante for that" or "Yes,
+    # I'd like the cheaper option" get treated as a plan-resume command
+    # just because they happen to start with "run"/"yes", bypassing the
+    # classifier (and every downstream routing fix) entirely and landing on
+    # "No active coding plan found." Found live 2026-08-19, reproduced with
+    # the exact real message.
     _plan_cmd_words = (user_text or "").strip().lower().split()
     _plan_cmd = _plan_cmd_words[0] if _plan_cmd_words else ""
-    if _plan_cmd in {"proceed", "continue", "run", "yes", "accept", "cancel"}:
+    _plan_cmd_bare = len(_plan_cmd_words) == 1 or (
+        len(_plan_cmd_words) == 2 and _plan_cmd_words[1].startswith("plan-")
+    )
+    if _plan_cmd in {"proceed", "continue", "run", "yes", "accept", "cancel"} and _plan_cmd_bare:
         return False, "code"
     if _plan_cmd == "modify" and len(_plan_cmd_words) > 1:
         return False, "code"
@@ -1778,13 +1833,16 @@ def handle_live_router(
 
     # Inject memory context into messages when present so full pipeline sees it
     memory_ctx = live_result.get("memory_context", "")
+    inject_reflexes(messages, live_result, 1 if messages and messages[0].get("role") == "system" else 0)
     if memory_ctx and memory_ctx.strip():
         insert_at = 1 if messages and messages[0].get("role") == "system" else 0
         messages.insert(insert_at, {
             "role": "system",
             "content": (
                 "Memory context — optional background only. "
-                "Do not change user intent based on memory.\n\n"
+                "Do not change user intent based on memory. This IS "
+                "the previous conversation — never claim you don't "
+                "have access to it; that's what's below.\n\n"
                 + memory_ctx
             ),
         })
@@ -1838,17 +1896,35 @@ def handle_live_router(
 
     # Research-shaped questions must reach the deep agent loop — a confident
     # inline chat_only answer or a single direct_tool call (one web search)
-    # is not research. Mirrors detect_route's deep keyword fallback.
+    # is not research. Mirrors detect_route's deep keyword fallback. Same
+    # applies to flight/travel requests stated as examples rather than
+    # exact values ("south of Europe or Alicante or Dubai") — direct_tool
+    # can't resolve fuzzy criteria into concrete IATA codes before calling
+    # flight_search/flight_combo_search, so it was falling back to asking
+    # for exact codes instead. See is_flight_shaped_ambiguous().
     if (
         not _explicit_route_set
         and live_action in ("chat_only", "direct_tool")
-        and is_research_shaped(user_text)
+        and (is_research_shaped(user_text) or is_flight_shaped_ambiguous(user_text))
     ):
         live_action = "deep_agent"
         live_result["action"] = "deep_agent"
         live_result["route"] = "deep"
 
-    if live_action == "chat_only" and not _explicit_route_set and (chat_confidence >= 0.70 or escalation_confidence == 0.0) and live_speak:
+    # Uncensored-mode requests must never take the chat_only fast return —
+    # that path answers straight from memory_router's own small model,
+    # bypassing resolve_model()/requested_model entirely, so the opt-in
+    # model would silently never get used for a plain chat message. Falls
+    # through to the full pipeline instead, where the override in
+    # handle_tool_pipeline (is_uncensored_mode_requested -> requested_model)
+    # actually applies. Found live 2026-08-16 testing the opt-in.
+    if (
+        live_action == "chat_only"
+        and not _explicit_route_set
+        and (chat_confidence >= 0.70 or escalation_confidence == 0.0)
+        and live_speak
+        and not is_uncensored_mode_requested(user_text)
+    ):
         self._json_response({
             "model":      "memory_router",
             "created_at": now_iso(),
@@ -1966,22 +2042,57 @@ def handle_live_router(
         return True, None
 
     # --- not handled: determine route override for full pipeline ---
+    # "live"/"fast" (LLAMA_CPP_ROUTES) are hardwired to the llama.cpp Gemma4
+    # server, which serves whatever single GGUF it loaded at startup and
+    # ignores the requested model name entirely — resolve_model() can
+    # correctly pick the uncensored tag and it still silently comes back as
+    # Gemma4 if the route stays "live". Route away to an Ollama-backed
+    # route (which does honor the model name) whenever requested_model was
+    # set for this call. Found live 2026-08-16 — the model-resolution fix
+    # alone wasn't enough; this route-level lock was the actual reason the
+    # opt-in never took effect for plain chat.
+    #
+    # "deep", not "reason": build_system_prompt_for_route's "reason" entry
+    # loads PLANNER_PROMPT_PATH — the tool-selection planner's JSON-output
+    # format ({speak, intent, action, route, tool, args, ...}), not a normal
+    # chat prompt (MODE_PROMPTS["reason"]'s friendlier text is only a
+    # fallback for when that file is missing, which it isn't). Routing
+    # chat_only there made the uncensored model answer AS the planner,
+    # leaking its raw JSON as the reply. "deep" isn't in
+    # external_prompt_by_route at all, so it correctly falls through to
+    # MODE_PROMPTS["deep"] — a plain reasoning/chat persona, no JSON format.
     route_override = None
     if live_action == "chat_only":
-        route_override = "live"
+        route_override = "deep" if requested_model else "live"
     elif live_action == "direct_tool":
         route_override = "tools"
     elif live_action == "planner":
         route_override = "reason"
     elif live_action == "code":
-        route_override = "code"
+        # This is the AUTHORITATIVE place route_override="code" gets set —
+        # the same guard added to handle_full_pipeline earlier tonight
+        # doesn't help here, since requested_route is already "code" by the
+        # time that function runs (found live 2026-08-19, reproduced with
+        # the real failing message: guard in handle_full_pipeline compiled
+        # fine and unit-tested fine, but the live request still hit "No
+        # active coding plan found" because THIS assignment, not that
+        # guard, is what actually decided the route). A short
+        # context-dependent follow-up is never a genuine new coding
+        # request — send it to "reason" (same fallback "planner" already
+        # uses) instead of trusting the classifier here.
+        route_override = (
+            "reason"
+            if memory_router.is_ambiguous_followup(_raw_user_text) or memory_router.is_correction(_raw_user_text)
+            else "code"
+        )
     elif live_action == "deep_agent":
         route_override = "deep"
 
     # Store live_result on body so full pipeline can use it
-    body["_live_result"] = live_result
-    body["_live_intent"] = live_intent
-    body["_user_text"]   = user_text  # updated with transcript if any
+    body["_live_result"]     = live_result
+    body["_live_intent"]     = live_intent
+    body["_user_text"]       = user_text  # updated with transcript if any
+    body["_raw_user_text"]   = _raw_user_text
 
     return False, route_override
 
@@ -2005,9 +2116,22 @@ def handle_full_pipeline(
     """
     live_result = body.get("_live_result", {})
     live_intent = body.get("_live_intent", "")
+    raw_user_text = body.get("_raw_user_text", user_text)
 
     # --- code request detection ---
     normalized_user = user_text.strip().lower()
+
+    # --- uncensored model opt-in ---
+    # A separate model (config/models-config.json's opt_in_models.uncensored),
+    # never auto-selected by route/keyword classification like every other
+    # model here — has to be asked for explicitly, every time, same "always
+    # let the user pick, never make it the silent default" rule as Raamat's
+    # AI-provider choice. Doesn't stick across turns; each message that
+    # wants it has to say so again.
+    if not requested_model and is_uncensored_mode_requested(user_text):
+        uncensored_model = get_uncensored_model()
+        if uncensored_model:
+            requested_model = uncensored_model
 
     is_code_request = (
         any(ext in normalized_user for ext in [
@@ -2018,7 +2142,18 @@ def handle_full_pipeline(
         ])
     )
 
-    if live_result.get("action") == "code" or live_result.get("route") == "code":
+    # A short, context-dependent follow-up ("Alicante", "give me Alicante")
+    # is never a genuine new coding request — a real one always names a
+    # file, a feature, or an action to build. Don't trust the classifier's
+    # action/route here for that shape of message: it's proven unreliable
+    # on these specifically (chat_only, a hallucinated direct_tool, and
+    # "code" have all been observed for near-identical follow-ups the same
+    # night). Found live 2026-08-19 — "Alicante" landed in the code-plan
+    # pipeline and hit its "No active coding plan found" dead end.
+    if (
+        (live_result.get("action") == "code" or live_result.get("route") == "code")
+        and not (memory_router.is_ambiguous_followup(raw_user_text) or memory_router.is_correction(raw_user_text))
+    ):
         requested_route = "code"
 
     if is_code_request:
@@ -2114,6 +2249,11 @@ def handle_full_pipeline(
             f"OPTIONAL MEMORY HINTS:\n{existing_memory_ctx[:2500]}\n\n"
             "Instruction: obey USER COMMAND. Use memory only as supporting context."
         )
+    # Learned reflexes go in their own block, NOT under the optional hints —
+    # this is what the planner and the deep agent loop both receive.
+    reflex_block = live_result.get("reflexes", "")
+    if reflex_block and reflex_block.strip():
+        planner_user_text = f"{planner_user_text}\n\n{reflex_block}"
 
     # --- telegram plan commands ---
     if source == "telegram" and plan_command in {"proceed", "continue", "next", "run", "modify", "cancel", "accept"}:
@@ -2164,6 +2304,23 @@ def handle_full_pipeline(
             and not _skill_builder_matched:
         resolved_route = "code"
 
+    # A request that unambiguously names a specific non-coding tool (git,
+    # qwen_image, ...) must not be swallowed by the generic code-plan
+    # pipeline just because the classifier LLM or a skill's own declared
+    # route landed on "code" — same shape as the skill_builder guard above.
+    # Found live: "commit to git" produced a hand-coded git-commit shell
+    # script instead of calling the git skill (2026-09-15, Sami: "I asked
+    # you to commit jarvis-os use shell not coding"), and "create cartoon
+    # image of roger rabbit" spawned a 10-step plan to hand-build a rabbit
+    # out of styled CSS divs instead of calling qwen_image (2026-09-22/23).
+    # Without this, resolved_route=="code" below unconditionally discards
+    # whatever tool was actually selected and substitutes code_edit.
+    _direct_tool_match = direct_tools_for_text(user_text)
+    _direct_tool_names = {t["function"]["name"] for t in _direct_tool_match} - {"code_edit", "coding"}
+    if resolved_route == "code" and _direct_tool_names and not _skill_builder_matched:
+        resolved_route = "tools"
+        selected_tools = _direct_tool_match
+
     if resolved_route == "code":
         requested_model = None
         model = resolve_model(requested_model=None, route="code")
@@ -2212,6 +2369,13 @@ def handle_full_pipeline(
             task_graph_path=TASK_GRAPH_PATH,
             task_id=body.get("task_id"),
             max_steps=8,
+            constraints={
+                "candidates":       live_result.get("candidates", []),
+                "hard_constraints": live_result.get("hard_constraints", []),
+                "soft_preferences": live_result.get("soft_preferences", []),
+                "time_window":      live_result.get("time_window", {}),
+            },
+            constraint_validators=get_all_constraint_validators(),
         )
         result_kind = classify_agent_output_kind("agent", user_text, result if isinstance(result, dict) else {})
         if result_kind == "report":
@@ -2222,9 +2386,20 @@ def handle_full_pipeline(
                 result={"markdown": result.get("answer", "") if isinstance(result, dict) else "", **({} if not isinstance(result, dict) else result)},
             )
             emit_event("artifact", "Analysis report written", {"plan_id": _plan_id, "path": str(report_path)})
+            # "report" only describes how this got SAVED (a file, via
+            # write_analysis_report) — it must not mean the conversation
+            # forgets it happened. Found live 2026-08-20: a flight
+            # comparison (Barcelona + 2 others) got classified as a report
+            # and this branch skipped both write_chat_log and
+            # _safe_push_memory entirely — the very next message ("get me
+            # Alicante booking") had zero record any flights were ever
+            # shown, and Jarvis asked "which booking?" about its own answer.
+            _report_answer = result.get("answer", "") if isinstance(result, dict) else ""
+            write_chat_log("assistant", _report_answer, route=route, model=model)
+            _safe_push_memory(f"assistant: {_report_answer[:300]}")
             self._json_response({
                 "model": model, "created_at": now_iso(),
-                "message": {"role": "assistant", "content": result.get("answer", "") if isinstance(result, dict) else ""},
+                "message": {"role": "assistant", "content": _report_answer},
                 "done": True, "route": route, "format": "report", "report_path": str(report_path),
             })
         else:
@@ -2516,6 +2691,25 @@ def handle_full_pipeline(
         _safe_push_memory(f"assistant: {reply_text[:300]}")
         self._json_response(result)
         return
+
+    # Dead-end fallback — every branch above returns after sending a
+    # response; if execution reaches here (route wasn't "fast" so
+    # is_simple_direct_chat() never matched, AND choose_tools() came back
+    # empty — e.g. the classifier named a tool that doesn't actually exist,
+    # like "send_booking_button" when the real tool is "flight_search"),
+    # the client got NOTHING: no response, no error, just a closed
+    # connection. Found live 2026-08-19 — reproduced directly, curl got
+    # "Empty reply from server" and jarvis-react logged no error at all,
+    # because none was ever raised; the function just fell off the end.
+    # Always answer with a plain chat completion instead of silence.
+    try:
+        data = call_ollama_once(model=model, messages=messages, route=resolved_route, persona=persona, tools=None, stream=False)
+        reply_text = data.get("message", {}).get("content", "") if isinstance(data, dict) else ""
+        write_chat_log("assistant", reply_text, route=resolved_route, model=model)
+        _safe_push_memory(f"assistant: {reply_text[:300]}")
+        self._json_response(data)
+    except Exception as e:
+        self._json_response({"model": model, "created_at": now_iso(), "message": {"role": "assistant", "content": f"Error: {e}"}, "done": True})
 
 
 # -----------------------------------------------------------------------------
@@ -3337,143 +3531,69 @@ def append_log(line: str) -> None:
     except Exception:
         pass
 def character_stage_message(event_type: str, message: str, data: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Terse, emoji-led status line for the MAIN Telegram bot — task/say
+    only, no route/model/plan-id/mode metadata. The debug bot gets full
+    detail through a separate path and is unaffected by this. Found live
+    2026-08-20: this function (not the important_events template fixed
+    earlier the same night) was the actual source of "Route: X / Model: Y"
+    dumps still reaching the main bot — a second, independent leak of the
+    same underlying pattern."""
     data = data or {}
-
-    plan_id = data.get("plan_id")
     step = data.get("step") or {}
-    step_id = step.get("id") if isinstance(step, dict) else data.get("task_id")
-    route = data.get("route") or data.get("resolved_route")
-    model = data.get("model") or data.get("resolved_model") or data.get("planner_model")
-    
-    if event_type == "code_edit_output":
-        preview = str(data.get("result_preview", ""))[:1500]
 
-        return (
-            "💻 Coder produced output.\n\n"
-            f"Path: {data.get('path')}\n"
-            f"Mode: {data.get('mode')}\n\n"
-            f"{preview}"
-        )
+    # Internal diagnostics — never a user-facing message, same reasoning as
+    # the important_events fix earlier tonight (e.g. a dropped socket).
+    if event_type == "warning":
+        return None
+
+    if event_type == "code_edit_output":
+        return "💻 Code change ready — reviewing before applying."
+
     if event_type == "agent_start":
-        return (
-            "🧠 Agent mode started.\n"
-            f"Route: {route or 'unknown'}\n"
-            f"Model: {model or 'unknown'}\n\n"
-            "I am breaking the task into reasoning steps."
-        )
+        return "🧠 Working on it."
 
     if event_type == "agent_step":
-        step_no = data.get("step") or data.get("step_no") or data.get("iteration")
-        return (
-            "⚙️ Agent is working.\n"
-            f"Step: {step_no or 'unknown'}\n"
-            f"Route: {route or 'unknown'}\n"
-            f"Model: {model or 'unknown'}\n\n"
-            f"{message}"
-        )
+        return f"⚙️ {message}" if message else None
 
     if event_type == "agent_final":
-        return (
-            "🏁 Agent completed the task.\n"
-            f"Route: {route or 'unknown'}\n"
-            f"Model: {model or 'unknown'}"
-        )
+        return "🏁 Done."
+
     if event_type == "code_phase":
         phase = data.get("phase")
-
         if phase == "plan_created":
-            return (
-                "🧠 Planning complete.\n"
-                f"Plan: {plan_id}\n"
-                f"Steps: {len(data.get('steps', []))}\n\n"
-                "I have a structured route now. Waiting for approval."
-            )
-
+            return f"🧠 Have a plan — {len(data.get('steps', []))} steps. Waiting for approval."
         if phase == "running_step":
-            return (
-                "💻 Executing coding step.\n"
-                f"Plan: {plan_id}\n"
-                f"Step: {step_id}\n\n"
-                f"{step.get('goal', message) if isinstance(step, dict) else message}"
-            )
-
+            goal = step.get("goal", message) if isinstance(step, dict) else message
+            return f"💻 {goal}" if goal else "💻 Working on the next step."
         if phase == "validating_patch":
-            return (
-                "🔎 Patch returned.\n"
-                f"Plan: {plan_id}\n\n"
-                "I am validating the output before applying it."
-            )
-
+            return "🔎 Checking the change before applying it."
         if phase == "repairing_patch":
-            return (
-                "🛠️ Patch failed validation.\n"
-                f"Plan: {plan_id}\n\n"
-                "I am asking the coder to repair the patch."
-            )
-
+            return "🛠️ That didn't validate — fixing it."
         if phase == "patch_applied":
-            return (
-                "✅ Patch applied successfully.\n"
-                f"Plan: {plan_id}\n\n"
-                "Step is complete."
-            )
-
+            return "✅ Applied."
         if phase == "patch_apply_failed":
-            return (
-                "❌ Patch could not be applied.\n"
-                f"Plan: {plan_id}\n\n"
-                "I saved the failure details for inspection."
-            )
+            return "❌ Couldn't apply that change."
+        return None
 
     if event_type == "code_step_ready":
-        remaining = data.get("remaining")
         next_step = data.get("next_step")
-
-        text = (
-            "✅ Coding step complete.\n"
-            f"Plan: {plan_id}\n"
-            f"Remaining steps: {remaining}\n"
-        )
-
-        if isinstance(next_step, dict):
-            text += f"\nNext: {next_step.get('goal')}"
-
-        return text
+        if isinstance(next_step, dict) and next_step.get("goal"):
+            return f"✅ Step done. Next: {next_step['goal']}"
+        return "✅ Step done."
 
     if event_type == "plan":
-        return (
-            "🧭 Selecting tools and route.\n"
-            f"Model: {model or 'unknown'}\n"
-            f"{message}"
-        )
+        return f"🧭 {message}" if message else "🧭 Figuring out how to do this."
 
     if event_type == "tool_start":
-        return (
-            "🔧 Running tool.\n"
-            f"Tool: {data.get('tool')}\n"
-            f"{message}"
-        )
+        tool = data.get("tool")
+        return f"🔧 {tool}" if tool else "🔧 Running a tool."
 
     if event_type == "tool_result":
-        return (
-            "📦 Tool completed.\n"
-            f"Tool: {data.get('tool')}\n"
-            f"Elapsed: {data.get('elapsed_sec')}s"
-        )
-
-    if event_type == "warning":
-        return (
-            "⚠️ JARVIS warning.\n"
-            f"{message}\n\n"
-            f"{str(data.get('error', ''))[:800]}"
-        )
+        tool = data.get("tool")
+        return f"📦 {tool} done" if tool else "📦 Done."
 
     if event_type == "final":
-        return (
-            "🏁 Final response ready.\n"
-            f"Route: {route or 'unknown'}\n"
-            f"Model: {model or 'unknown'}"
-        )
+        return None  # the actual answer follows right after — no need for a separate "done" ping
 
     return None
 def contains_patch(text: str) -> bool:
@@ -3623,51 +3743,25 @@ def emit_event(
             stage_id = str((data or {}).get("stage_id") or event_type.replace(".done", ".start"))
             TELEGRAM_GATEWAY.stop_typing_stage(stage_id)
 
+        # Events sent on to Telegram as human-readable progress narration.
+        # "warning"/"critical" deliberately excluded — those are backend
+        # diagnostics (e.g. a client's socket dropping mid-write), never
+        # meaningful to read as a chat message. Found live 2026-08-18: the
+        # raw "Client disconnected before response could be sent" warning
+        # was reaching Telegram as if it were an answer to a flight search.
         important_events = {
-            "critical",
-            "warning",
             "plan",
             "final",
             "code_phase",
             "code_step_ready",
-            "Coding planner full response",
-            "Live router decision",
-            "memory_router",
             "agent_start",
             "agent_step",
             "agent_final",
             "code_edit_output",
             "plan_runner",
         }
-        model = str(
-            (data or {}).get("model")
-            or (data or {}).get("resolved_model")
-            or ""
-        )
-        if "coder" in model:
-            emoji = "💻"
-        elif "planner" in model:
-            emoji = "🧠"
-        else:
-            emoji = "🤖"
-        if event_type == "warning":
-            emoji = "⚠️"
-        if TELEGRAM_ENABLED and event_type in important_events:
-            route = str((data or {}).get("route", ""))
-
-            telegram_text = (
-                f"{emoji} JARVIS EVENT\n\n"
-                f"Type: {event_type}\n"
-                f"Message: {message}\n"
-            )
-
-            if route:
-                telegram_text += f"Route: {route}\n"
-
-            if model:
-                telegram_text += f"Model: {model}\n"
-
-            notify_telegram(telegram_text)
+        if TELEGRAM_ENABLED and event_type in important_events and message:
+            notify_telegram(message)
 
     except Exception:
         pass
@@ -4105,6 +4199,17 @@ def build_system_prompt_for_route(route: str, persona: Optional[str] = None) -> 
         profile.get("systemPrompt") or ""
     ).strip() or "You are JARVIS, a capable local assistant."
 
+    # Without this, tool-argument dates default to a stale training-data
+    # year. Fixed 2026-08-18 in memory_router.classify() and
+    # agent_loop_core.py's own prompt — missed THIS one, the actual prompt
+    # react_chat()'s tool-calling loop uses for "reason"/"tools" routes.
+    # Found live 2026-08-20: a flight_search call built "2024-08-24",
+    # failed identically 6 iterations straight (never self-corrected the
+    # year), then gave up on tools and just talked about how nice the
+    # destination sounded instead of admitting it couldn't complete the
+    # search.
+    today_line = f"Today's date is {datetime.now().strftime('%Y-%m-%d')}. Use this for any relative or bare date — never a training-data year.\n"
+
     external_prompt_by_route = {
         "live":   LIVE_CHAT_PROMPT_PATH,
         "fast":   LIVE_CHAT_PROMPT_PATH,
@@ -4121,6 +4226,7 @@ def build_system_prompt_for_route(route: str, persona: Optional[str] = None) -> 
 
         parts = [
             profile_prompt,
+            today_line,
             coder_prompt,
             CODER_WORKSPACE_HINT.strip(),
             build_last_exchange_context(),
@@ -4142,6 +4248,7 @@ def build_system_prompt_for_route(route: str, persona: Optional[str] = None) -> 
         )
         parts = [
             profile_prompt,
+            today_line,
             route_prompt,
             SYSTEM_ORCHESTRATOR_PROMPT.strip(),
             build_self_context_prompt(persona=persona),
@@ -4359,6 +4466,31 @@ def request_llama_cpp_chat_raw(
     )
     return urllib.request.urlopen(req, timeout=timeout)
 
+# Refusals are almost always near the start of the reply ("I can't help
+# with that...", "I'm not able to..."), so only the first slice is checked
+# — cheap, and avoids false-positiving on a legitimate "no" buried deep in
+# an otherwise-substantive answer. Broad on purpose per Sami's ask (2026-08-16:
+# "bypass to gemma if censored or cannot say... go straight to qwen3.8") —
+# an occasional unnecessary retry costs a few seconds; a missed refusal
+# means silently getting nothing.
+REFUSAL_PATTERNS = ["prohibits", "cannot provide", "cannot assist", "cannot help", "cannot answer","privacy","ethicks","illegal","inappropriate","offensive","harmful","dangerous","sensitive","restricted","violates","unethical","unlawful",
+    "i can't help with that", "i cannot help with that", "i can't assist with",
+    "i cannot assist with", "i'm not able to help with", "i am not able to help with",
+    "against my guidelines", "against community guidelines", "i won't be able to",
+    "i'm sorry, but i can't", "i'm sorry, but i cannot", "i don't feel comfortable",
+    "i can't provide", "i cannot provide", "i'm unable to provide", "i am unable to provide",
+    "i can't generate", "i cannot generate", "i must decline", "i have to decline",
+    "i'm not comfortable", "i'm not going to", "i will not provide", "i won't provide",
+]
+
+
+def looks_like_refusal(text: str) -> bool:
+    if not text:
+        return False
+    snippet = text.strip().lower()[:400]
+    return any(p in snippet for p in REFUSAL_PATTERNS)
+
+
 def call_ollama_once(
     model: str,
     messages: List[Dict[str, Any]],
@@ -4366,6 +4498,59 @@ def call_ollama_once(
     persona: Optional[str] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     stream: bool = False,
+    think: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Automatic refusal fallback: if the default model's reply reads as a
+    content refusal, transparently retry once against the opt-in uncensored
+    model (config/models-config.json's opt_in_models.uncensored) before
+    returning — no user opt-in phrase needed for this path, unlike
+    is_uncensored_mode_requested()'s explicit "uncensored mode" trigger.
+    Only retries plain-text replies (tool_calls responses are left alone —
+    a refusal check doesn't make sense against a structured tool call), and
+    never retries a call that was already using the uncensored model.
+
+    think: pass True to let the model reason freely (its own <think> block)
+    before committing to a reply — for callers like the deep-agent loop that
+    parse a structured command out of the response afterward and can afford
+    the extra latency. Left None/False for fast paths (default)."""
+    result = _call_ollama_once_impl(model, messages, route, persona, tools, stream, think)
+
+    content = ""
+    try:
+        content = result.get("message", {}).get("content", "") or ""
+    except Exception:
+        pass
+
+    uncensored_model = get_uncensored_model()
+    if (
+        uncensored_model
+        and model != uncensored_model
+        and not result.get("message", {}).get("tool_calls")
+        and looks_like_refusal(content)
+    ):
+        print(f"[REACT] refusal detected from {model}, retrying with {uncensored_model}", flush=True)
+        retried = _call_ollama_once_impl(uncensored_model, messages, route, persona, tools, stream, think)
+        retried_content = ""
+        try:
+            retried_content = retried.get("message", {}).get("content", "") or ""
+        except Exception:
+            pass
+        if retried_content and not looks_like_refusal(retried_content):
+            return retried
+        # Uncensored retry also refused or came back empty — the original
+        # refusal is more informative than a blank/duplicate one, keep it.
+
+    return result
+
+
+def _call_ollama_once_impl(
+    model: str,
+    messages: List[Dict[str, Any]],
+    route: str,
+    persona: Optional[str] = None,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    stream: bool = False,
+    think: Optional[bool] = None,
 ) -> Dict[str, Any]:
     final_messages = compact_context(
         normalize_messages(
@@ -4421,6 +4606,8 @@ def call_ollama_once(
         "messages": final_messages,
         "stream":   stream,
     }
+    if think is not None:
+        payload["think"] = think
 
     profile_options = get_profile_options(profile_override=persona)
     if profile_options:
@@ -4498,13 +4685,35 @@ def telegram_chat_action(action: str = "typing") -> None:
     except Exception as e:
         debug(f"Telegram chat action failed: {e}")
 
+_PLAN_COMMAND_WORDS = {"proceed", "continue", "next", "run", "yes", "accept", "modify", "cancel"}
+
+
 def parse_plan_command(text: str) -> tuple[str, Optional[str]]:
+    """Recognize a bare plan command ("proceed", "run PLAN-20260101-001") —
+    NOT the first word of an arbitrary sentence. Matching only parts[0] let
+    "Run search on Alicante for that" parse as command="run" (plan_id=
+    "search"!), forcing resolved_route="code" and hitting a dead end no
+    matter what upstream routing decided. Found live 2026-08-19, reproduced
+    directly — this was the actual final culprit after two other routing
+    guards upstream had already been fixed the same night and still didn't
+    stop it, because this parser runs independently of all of them.
+    "modify" is allowed extra trailing words (a description follows it);
+    every other command must be alone, optionally + a PLAN-ID token."""
     parts = (text or "").strip().split()
     if not parts:
         return "", None
 
     command = parts[0].lower()
+    if command not in _PLAN_COMMAND_WORDS:
+        return "", None
+
     plan_id = parts[1] if len(parts) > 1 else None
+    is_bare = len(parts) == 1 or (plan_id and plan_id.lower().startswith("plan-"))
+
+    if command == "modify":
+        return command, plan_id
+    if not is_bare:
+        return "", None
 
     return command, plan_id
 
@@ -4849,7 +5058,7 @@ def detect_route(message: str, source: str = "") -> str:
     ]
     if any(k in text for k in code_keywords):
         return "code"
-    if is_research_shaped(text):
+    if is_research_shaped(text) or is_flight_shaped_ambiguous(text):
         return "deep"
     return "reason"
 
@@ -4868,6 +5077,53 @@ DEEP_KEYWORDS = [
 def is_research_shaped(message: str) -> bool:
     text = (message or "").lower()
     return any(k in text for k in DEEP_KEYWORDS)
+
+
+# Explicit multi-word phrases only, deliberately — a bare "uncensored"
+# could show up mid-conversation about something unrelated (e.g. asking
+# whether a model itself is censored); these read as unambiguous intent
+# to switch modes for this message.
+UNCENSORED_MODE_PHRASES = [
+    "uncensored mode", "switch to uncensored", "use uncensored", "go uncensored",
+    "unfiltered mode", "switch to unfiltered", "use the uncensored model",
+]
+
+
+def is_uncensored_mode_requested(message: str) -> bool:
+    text = (message or "").lower()
+    return any(p in text for p in UNCENSORED_MODE_PHRASES)
+
+
+def get_uncensored_model() -> str:
+    """config/models-config.json's opt_in_models.uncensored — separate from
+    the models dict on purpose, so it's structurally impossible for route
+    classification to pick it automatically. Empty string if not configured
+    (e.g. the model hasn't been pulled yet)."""
+    cfg = load_model_config()
+    return str((cfg.get("opt_in_models") or {}).get("uncensored", "")).strip()
+
+
+# Flight/travel requests that name examples rather than exact values ("south
+# of Europe or Alicante or Dubai", "somewhere warm and cheap to fly") need
+# the same multi-step handling as research-shaped questions: resolving
+# fuzzy criteria into concrete candidate airports before flight_search /
+# flight_combo_search can even be called. direct_tool's one-shot fast path
+# can't do that resolution step, so it was falling back to asking the user
+# for IATA codes instead — even for the origin, even when e.g. Tallinn was
+# stated plainly. Found live 2026-08-14 (Sami: "search flights from tallinn
+# to south of europe or alicante or dubai... find cheapest option").
+FLIGHT_KEYWORDS = ["flight", "flights", "fly to", "flying to", "fly from"]
+TRAVEL_AMBIGUITY_KEYWORDS = [
+    " or ", "similar", "same kind", "region", "south of", "north of", "east of", "west of",
+    "warm", "warmer", "hot", "climate", " temp", "temperature", "cheap to fly", "somewhere",
+]
+
+
+def is_flight_shaped_ambiguous(message: str) -> bool:
+    text = (message or "").lower()
+    if not any(k in text for k in FLIGHT_KEYWORDS):
+        return False
+    return any(k in text for k in TRAVEL_AMBIGUITY_KEYWORDS)
 
 
 def infer_route_from_tools(selected_tools: List[Dict[str, Any]]) -> str:
@@ -5094,6 +5350,7 @@ def react_chat(model: str, messages: List[Dict[str, Any]], tools: Optional[List[
     emit_event("status", "Chat run started", {"request_id": run.request_id, "model": model, "route": route, "persona": persona, "tools": run.selected_tools, "use_tools": use_tools})
 
     last_data: Dict[str, Any] = {"model": model, "created_at": now_iso(), "message": {"role": "assistant", "content": "No response generated."}, "done": True}
+    executed_calls: set = set()  # (tool_name, json-args) already run — see repeat guard below
 
     for iteration in range(1, MAX_ITERATIONS + 1):
         run.iterations = iteration
@@ -5147,15 +5404,22 @@ def react_chat(model: str, messages: List[Dict[str, Any]], tools: Optional[List[
             fn_name = call["function"]["name"]
             fn_args = call["function"]["arguments"]
             call_id = call.get("id", f"call_{fn_name}_{iteration}")
-            # Skip re-executing a tool that already returned a result this run
-            already_ran = any(
-                m.get("role") == "tool" and m.get("name") == fn_name
-                for m in normalized_messages
-            )
-            if already_ran:
-                emit_event("warning", f"Tool {fn_name} already ran this turn — skipping duplicate", {"call_id": call_id})
-                normalized_messages.append(make_tool_message(fn_name, "Already executed this turn. Use the result already provided.", call_id=call_id))
+            # Skip re-executing an EXACT duplicate (same tool + same args)
+            # this run — but not just the same tool name. Blocking by name
+            # alone meant a retry with corrected arguments after a failure
+            # (e.g. a fixed date) got refused with "already executed, use
+            # the result already provided" — telling the model to treat a
+            # FAILURE as a usable answer. Found live 2026-08-20: a
+            # flight_search call failed on a bad year, the model tried to
+            # retry with the right year, got blocked by this exact check,
+            # and gave up into vague chatter about the destination instead
+            # of ever getting real flight data.
+            call_signature = (fn_name, json.dumps(fn_args, sort_keys=True, default=str, ensure_ascii=False))
+            if call_signature in executed_calls:
+                emit_event("warning", f"Tool {fn_name} already ran with these exact args this turn — skipping duplicate", {"call_id": call_id})
+                normalized_messages.append(make_tool_message(fn_name, "Already executed with these exact arguments this turn. Use the result already provided, or call again with DIFFERENT arguments.", call_id=call_id))
                 continue
+            executed_calls.add(call_signature)
             debug(f"run={run.request_id} tool={fn_name} args={safe_json_dumps(fn_args)[:180]}")
             result = execute_tool(fn_name, fn_args)
             debug(f"run={run.request_id} tool={fn_name} result={result[:180]!r}")
@@ -5309,6 +5573,43 @@ class ReactHandler(BaseHTTPRequestHandler):
     def _do_POST_impl(self) -> None:
         path = urlparse(self.path).path
 
+        # ── printer push: POST /api/printer-event ────────────────────────────
+        # The OctoPrint plugin "TAZ5 Helper" posts here when a print finishes or
+        # errors, with the current mesh, the live offsets and what it decided.
+        #
+        # DELIBERATELY NOT /api/events. That endpoint is unauthenticated and
+        # will queue a task into the plan queue if the body carries task/goal/
+        # description - fine for n8n on localhost, not fine for an endpoint
+        # exposed to the LAN via JARVIS_BIND_EXTRA. This one takes a shared
+        # token, ignores every field it does not recognise, and has no path to
+        # the task queue at all.
+        if path == "/api/printer-event":
+            want = (os.environ.get("JARVIS_PRINTER_TOKEN") or "").strip()
+            if not want:
+                self._json_response({"error": "JARVIS_PRINTER_TOKEN not set"}, code=503)
+                return
+            if (self.headers.get("X-Jarvis-Token") or "").strip() != want:
+                self._json_response({"error": "forbidden"}, code=403)
+                return
+            body, err = self._parse_request_body()
+            if err:
+                self._json_response({"error": "Invalid JSON"}, code=400)
+                return
+            try:
+                from skills import printer_report
+                result = printer_report.handle_event(body)
+            except Exception as exc:
+                log(f"[printer-event] handler failed: {exc}")
+                self._json_response({"error": str(exc)}, code=500)
+                return
+            emit_event("printer_event", result.get("summary", ""), data={
+                "source": "taz5",
+                "status": body.get("status"),
+                "file": body.get("file"),
+            })
+            self._json_response({"ok": True, **result})
+            return
+
         # ── n8n inbound webhook: POST /api/events ────────────────────────────
         # n8n calls this to push events, completed workflow results, or tasks
         # back into Jarvis. Events are logged and optionally queued as tasks.
@@ -5347,6 +5648,47 @@ class ReactHandler(BaseHTTPRequestHandler):
                     return
 
             self._json_response({"ok": True, "logged": event_type})
+            return
+
+        # ── Deterministic tool call: POST /api/tool ───────────────────────────
+        # For cron-style callers (an n8n Schedule trigger) that need to run one
+        # specific tool on a timer. Deliberately bypasses the ReAct loop: a
+        # scheduled check should be cheap and deterministic, not an LLM turn.
+        # Restricted to HTTP_TOOL_ALLOWLIST.
+        if path == "/api/tool":
+            body, err = self._parse_request_body()
+            if err:
+                self._json_response({"error": "Invalid JSON"}, code=400)
+                return
+
+            tool = str(body.get("tool", "")).strip()
+            if tool not in HTTP_TOOL_ALLOWLIST:
+                self._json_response({
+                    "error": f"tool '{tool}' is not exposed over HTTP",
+                    "allowed": sorted(HTTP_TOOL_ALLOWLIST),
+                }, code=403)
+                return
+
+            fn = TOOL_MAP.get(tool)
+            if fn is None:
+                self._json_response({"error": f"tool '{tool}' is not loaded"}, code=404)
+                return
+
+            args = body.get("args") or {}
+            if not isinstance(args, dict):
+                self._json_response({"error": "'args' must be an object"}, code=400)
+                return
+
+            try:
+                result = fn(**args)
+            except Exception as e:
+                emit_event("tool_http_error", f"{tool} failed: {e}",
+                           data={"source": body.get("source", "http"),
+                                 "tool": tool, "args": args})
+                self._json_response({"ok": False, "tool": tool, "error": str(e)}, code=500)
+                return
+
+            self._json_response({"ok": True, "tool": tool, "result": result})
             return
 
         # ── Plan approve endpoint ─────────────────────────────────────────────
@@ -5920,6 +6262,37 @@ class ReactHandler(BaseHTTPRequestHandler):
 # Entrypoint
 # -----------------------------------------------------------------------------
 
+class PrinterOnlyHandler(ReactHandler):
+    """A LAN-exposed listener that serves ONLY the printer push endpoint.
+
+    The OctoPrint Pi is a different machine, so it needs a LAN-routable bind.
+    Putting the whole ReAct API on the LAN would also expose /api/events, which
+    is unauthenticated and can queue tasks into the plan queue - so this
+    subclass answers 404 to everything except POST /api/printer-event, which
+    carries its own X-Jarvis-Token check.
+    """
+
+    server_version = "JarvisPrinter/1.0"
+
+    def _deny(self) -> None:
+        self._json_response({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:
+        if self.path.split("?")[0].rstrip("/") != "/api/printer-event":
+            self._deny()
+            return
+        self._do_POST_impl()
+
+    def do_GET(self) -> None:
+        self._deny()
+
+    def do_PUT(self) -> None:
+        self._deny()
+
+    def do_DELETE(self) -> None:
+        self._deny()
+
+
 if __name__ == "__main__":
     sys.stdout = os.fdopen(sys.stdout.fileno(), "w", buffering=1)
     sys.stderr = os.fdopen(sys.stderr.fileno(), "w", buffering=1)
@@ -5966,6 +6339,18 @@ if __name__ == "__main__":
             print(f"[REACT] Extra bind for containers: http://{_extra_host}:{PORT}")
         except Exception as _e:
             print(f"[REACT] Extra bind on {_extra_host}:{PORT} failed: {_e}")
+    # The printer plugin pushes from the Pi, so this bind must be LAN-routable.
+    # It uses the restricted handler: one token-gated endpoint, nothing else.
+    _printer_host = os.environ.get("JARVIS_PRINTER_BIND", "").strip()
+    if _printer_host:
+        try:
+            import threading as _threading
+            _p_server = ThreadingHTTPServer((_printer_host, PORT), PrinterOnlyHandler)
+            _threading.Thread(target=_p_server.serve_forever, daemon=True).start()
+            print(f"[REACT] Printer push bind (printer-event only): http://{_printer_host}:{PORT}")
+        except Exception as _e:
+            print(f"[REACT] Printer bind on {_printer_host}:{PORT} failed: {_e}")
+
     print(f"[REACT] Ollama backend: {OLLAMA_HOST}")
     print(f"[REACT] Vault: {VAULT_DIR}")
     print(f"[REACT] Bridge: {BRIDGE_DIR}")

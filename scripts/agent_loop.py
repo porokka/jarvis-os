@@ -129,10 +129,21 @@ def top_candidates(task: str, top_n: int = 3) -> list[dict]:
     return candidates
 
 
-# ── LLM call (Ollama) ─────────────────────────────────────────────────────────
+# ── LLM call (Ollama) with GPU self-recovery ─────────────────────────────────
+# A cold model load with a full GPU (pinned models + gemma vision holding VRAM)
+# stalls until the call times out. On failure, gpu_broker (shared with
+# plan_runner.py and skill_builder.py — see scripts/gpu_broker.py) unloads
+# other Ollama models and evicts gemma vision if needed, then we retry once
+# with a long cold-load timeout.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_broker
 
-def _ollama_chat(messages: list[dict], model: str = ROUTER_MODEL, timeout: int = 30) -> str:
-    """Call Ollama chat endpoint, return assistant text."""
+RETRY_TIMEOUT = int(os.getenv("JARVIS_LLM_RETRY_TIMEOUT", "300"))
+
+
+def _ollama_chat(messages: list[dict], model: str = ROUTER_MODEL, timeout: int = 60) -> str:
+    """Call Ollama chat; on timeout/failure, clean the GPU and retry once with a
+    long cold-load timeout. Never leaves the vision server stopped."""
     import urllib.request
 
     payload = json.dumps({
@@ -142,18 +153,27 @@ def _ollama_chat(messages: list[dict], model: str = ROUTER_MODEL, timeout: int =
         "options":  {"temperature": 0.1, "num_predict": 512},
     }).encode()
 
-    req = urllib.request.Request(
-        f"{OLLAMA_HOST}/api/chat",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    def call(t: int) -> str:
+        req = urllib.request.Request(
+            f"{OLLAMA_HOST}/api/chat", data=payload,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=t) as resp:
+            return json.loads(resp.read())["message"]["content"].strip()
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-            return data["message"]["content"].strip()
+        return call(timeout)
     except Exception as e:
-        return f"[llm_error] {e}"
+        first_err = e
+
+    print(f"[router] ollama call failed ({first_err}) — recovering GPU, retrying "
+          f"with {RETRY_TIMEOUT}s cold-load timeout", flush=True)
+    recovery = gpu_broker.recover_for_model(model, log_prefix="router")
+    try:
+        return call(max(timeout, RETRY_TIMEOUT))
+    except Exception as e2:
+        return f"[llm_error] {e2} (after GPU recovery; unloaded={recovery.unloaded})"
+    finally:
+        gpu_broker.restore_after(recovery)
 
 
 # ── Router logic ──────────────────────────────────────────────────────────────

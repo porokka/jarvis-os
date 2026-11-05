@@ -675,22 +675,25 @@ def _notify_telegram(text: str) -> None:
     ][:1]
     if not token or not chat_ids:
         return
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from services.telegram_gateway import TelegramGateway
+    pieces = TelegramGateway._split_for_telegram(text) or [""]
     for chat_id in chat_ids:
-        try:
-            payload = urllib.parse.urlencode({
-                "chat_id": chat_id,
-                "text": text[:3900],
-            }).encode()
-            urllib.request.urlopen(
-                urllib.request.Request(
-                    f"https://api.telegram.org/bot{token}/sendMessage",
-                    data=payload,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                ),
-                timeout=10,
-            )
-        except Exception as e:
-            print(f"[runner] telegram notify failed: {e}")
+        for i, piece in enumerate(pieces):
+            if i:
+                time.sleep(0.3)
+            try:
+                payload = urllib.parse.urlencode({"chat_id": chat_id, "text": piece}).encode()
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"https://api.telegram.org/bot{token}/sendMessage",
+                        data=payload,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    ),
+                    timeout=10,
+                )
+            except Exception as e:
+                print(f"[runner] telegram notify failed (chunk {i + 1}/{len(pieces)}): {e}")
 
 
 def dispatch_task(task: dict) -> tuple[bool, str]:

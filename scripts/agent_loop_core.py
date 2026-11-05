@@ -295,9 +295,12 @@ def run_agent_loop(
     # New params — optional, backward-compatible
     plan_id: Optional[str] = None,
     skill_tool_map: Optional[dict] = None,   # merged TOOL_MAP from all skills
+    constraints: Optional[dict] = None,      # structured extraction from memory_router.classify()
+    constraint_validators: Optional[dict] = None,  # get_all_constraint_validators()
 ) -> dict:
     trace        = []
     observations = []
+    executed_actions: set = set()  # (tool_name, json-args) already run — see repeat guard below
 
     if not task_id:
         task = create_task(
@@ -349,8 +352,79 @@ def run_agent_loop(
         "\nIMPORTANT: Use code_edit ONLY when the user explicitly names a file to edit."
         "\nFor all other tasks — shell commands, model ops, file reads, searches — use the matching tool."
     )
+    fuzzy_input_note = (
+        "\nWhen the user gives examples or a description instead of exact tool "
+        "arguments (a few named cities standing in for 'somewhere like this', a "
+        "region name instead of an airport code, a date range instead of one "
+        "date), resolve that into concrete candidate values yourself — using "
+        "your own knowledge, or a search tool if you need current data — before "
+        "calling the tool. Only ask the user to supply an exact value when you "
+        "genuinely cannot make a reasonable judgment call (e.g. the request is "
+        "truly ambiguous between two very different intents).\n"
+        "When the user lists several acceptable alternatives ('X or Y or Z'), "
+        "do not exhaustively search every one — each search costs a real step "
+        "and the step budget is limited. Pick the 1-2 most promising options "
+        "up front (by your own judgment — cost, distance, known deals) and "
+        "search only those. State which you focused on and why in the final "
+        "answer, rather than spending the whole budget comparing all of them.\n"
+        "When the user states a hard constraint that the main tool can't check "
+        "itself (it needs a different tool to verify per-candidate), check it "
+        "BEFORE the main search/comparison, not after — don't silently ignore "
+        "a stated constraint just because the tool that would enforce it isn't "
+        "the obvious one for the main request."
+    )
 
-    system_agent_prompt = f"""You are JARVIS agent executor.{plan_context}
+    # Structured constraint extraction (see Projects/OperationJarvis/
+    # constraint-extraction-design in the vault) — memory_router.classify()
+    # already parsed candidates/hard_constraints/soft_preferences/time_window
+    # out of the user's message for deep_agent requests. Render them directly
+    # instead of making the model re-derive them from raw_text, and use the
+    # per-skill CONSTRAINT_VALIDATORS registry (e.g. weather.py registers
+    # "temperature") to say which tool enforces which field and in what
+    # order — that mapping is data here, not a domain-specific prompt
+    # paragraph, so a new skill can add a new constraint type without this
+    # system prompt growing.
+    constraint_validators = constraint_validators or {}
+    if constraints and any(constraints.get(k) for k in ("candidates", "hard_constraints", "soft_preferences", "time_window")):
+        lines = ["\nStructured constraints already extracted from the user's request — use "
+                 "directly, don't re-derive from scratch:"]
+        if constraints.get("candidates"):
+            lines.append(f"- Candidates to evaluate: {constraints['candidates']}")
+        if constraints.get("time_window"):
+            lines.append(f"- Time window: {constraints['time_window']}")
+        for hc in constraints.get("hard_constraints") or []:
+            field = hc.get("field", "")
+            validator = constraint_validators.get(field)
+            if validator and validator.get("order") == "pre_search":
+                lines.append(
+                    f"- Hard constraint '{field}' {hc.get('operator','')} {hc.get('value','')}"
+                    f"{(' ' + hc['unit']) if hc.get('unit') else ''}: use the '{validator['tool']}' "
+                    f"tool (args like {validator.get('args', {})}) for EACH candidate BEFORE "
+                    f"searching/comparing them, drop any candidate that fails it, proceed only "
+                    f"with survivors."
+                )
+            else:
+                lines.append(
+                    f"- Hard constraint '{field}' {hc.get('operator','')} {hc.get('value','')}"
+                    f"{(' ' + hc['unit']) if hc.get('unit') else ''}: no dedicated pre-check tool "
+                    "registered — filter this from results after the main search/compare step."
+                )
+        if constraints.get("soft_preferences"):
+            lines.append(f"- Soft preferences (rank survivors by these, never exclude on them): "
+                         f"{constraints['soft_preferences']}")
+        fuzzy_input_note += "\n".join(lines)
+
+    # Today's date — without this the model has no way to know "next week" or
+    # a bare "24.8" means this year, and defaults to stale training-data years
+    # (e.g. 2024) when it constructs dates for a tool call. Found live
+    # 2026-08-18: a flight search failed twice in a row on Duffel's API with
+    # "Invalid date" (2024, then 2025) before finally guessing 2026 on the
+    # last step — wasting most of the step budget on doomed searches.
+    today_str = str(now_iso())[:10]
+
+    system_agent_prompt = f"""You are JARVIS agent executor. Today's date is {today_str} — use \
+this for any relative date ("next week", "24.8", "this weekend") or when a tool needs a \
+concrete date and none was given. Never default to a training-data year.{plan_context}
 
 Work in this loop:
 PLAN: brief next step
@@ -366,7 +440,7 @@ Rules:
 - Use exact tool argument names and enum values from the tool descriptions.
 - Prefer small safe steps.
 - Stop as soon as you can answer.
-- Do not use markdown fences.{code_edit_note}
+- Do not use markdown fences.{code_edit_note}{fuzzy_input_note}
 
 Available tools:
 {available_tools}""".strip()
@@ -395,6 +469,7 @@ FINAL: ...""".strip()
                 route=effective_route,
                 tools=None,
                 stream=False,
+                think=True,
             )
             model_response = data.get("message", {}).get("content", "")
         except Exception as e:
@@ -446,6 +521,35 @@ FINAL: ...""".strip()
         # ── ACT ───────────────────────────────────────────────────────────────
         if command == "ACT":
             tool_name, tool_args = parse_agent_action(payload)
+
+            # Repeat guard — free-thinking steps can genuinely reconsider and
+            # revisit an earlier idea, but re-running the exact same call
+            # never produces a new result, so it's circling rather than
+            # reasoning. Block it once and force a different move instead of
+            # burning the step budget on the same observation twice.
+            action_key = (tool_name, json.dumps(tool_args, sort_keys=True, default=str))
+            if action_key in executed_actions:
+                observation = (
+                    f"Already called {tool_name} with these exact arguments this run — "
+                    "the result hasn't changed. Use the observation already recorded above, "
+                    "try different arguments, a different tool, or move to FINAL."
+                )
+                emit_event("agent_redirect", "Repeated action blocked", {
+                    "task_id": task_id, "step": step_no, "tool": tool_name, "args": tool_args,
+                })
+                working_prompt = f"""User request:
+{user_message}
+
+Previous observations:
+{json.dumps(observations, indent=2, ensure_ascii=False)}
+
+{observation}
+
+Return one:
+ACT: tool_name | {{"key": "value"}}
+FINAL: ...""".strip()
+                continue
+            executed_actions.add(action_key)
 
             # Guard: if model tries code_edit without a file in the request, redirect
             if tool_name == "code_edit":
@@ -560,8 +664,45 @@ FINAL: ...""".strip()
         "route": effective_route, "model": model,
     })
 
-    last_text = trace[-1].get("payload") if trace else ""
-    answer    = last_text or "Agent loop reached the step limit before producing a final answer."
+    # The forced "last step, return ONLY FINAL:" prompt (above) doesn't
+    # guarantee compliance — the model can still emit another ACT/PLAN-shaped
+    # response on the very last step, which then has no FINAL to parse.
+    # Found live 2026-08-18: that raw tool-call text (e.g. 'flight_combo_search
+    # | {"origin": "TLL", ...}') was surfacing directly as the "answer" —
+    # unreadable garbage instead of a real reply. Make one bounded, format-free
+    # synthesis call from the actual observations gathered instead of trusting
+    # the ReAct-format parser to have produced something readable.
+    last_command = trace[-1].get("command") if trace else None
+    answer = trace[-1].get("payload") if trace else ""
+
+    if last_command != "FINAL" and observations:
+        try:
+            synthesis = call_ollama_once(
+                model=model,
+                messages=[
+                    {"role": "system", "content": (
+                        "Write a concise, plain-text final answer to the user's request "
+                        "using only the observations below. No ACT/PLAN/FINAL formatting, "
+                        "no markdown fences — just the answer a person would read."
+                    )},
+                    {"role": "user", "content": (
+                        f"User request:\n{user_message}\n\nObservations:\n"
+                        f"{json.dumps(observations, indent=2, ensure_ascii=False)[:6000]}"
+                    )},
+                ],
+                route=effective_route,
+                tools=None,
+                stream=False,
+            )
+            synthesized = strip_thinking_tags(
+                synthesis.get("message", {}).get("content", "") or ""
+            ).strip()
+            if synthesized:
+                answer = synthesized
+        except Exception as e:
+            print(f"[AGENT] step-limit synthesis failed, falling back to raw trace: {e}")
+
+    answer = answer or "Agent loop reached the step limit before producing a final answer."
 
     append_task_event(task_graph_path, now_iso, task_id, "agent_limit", {
         "steps": max_steps, "answer": answer[:2000],
