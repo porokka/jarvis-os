@@ -59,7 +59,7 @@ STATE_FILE = Path(os.getenv("INVITE_STATE", str(PROJECT_ROOT / "data" / "invite_
 # Trusted senders. Titan auto-imports EVERY invite server-side, so this guard's
 # job is to flag (and optionally remove) invites NOT from these senders.
 ALLOW_DOMAINS = {d.strip().lower() for d in os.getenv(
-    "INVITE_ALLOW_DOMAINS", "poro-it.com,hi-is.com,alchemians.com").split(",") if d.strip()}
+    "INVITE_ALLOW_DOMAINS", "").split(",") if d.strip()}
 ALLOW_EMAILS = {a.strip().lower() for a in os.getenv(
     "INVITE_ALLOW_EMAILS", "").split(",") if a.strip()}
 

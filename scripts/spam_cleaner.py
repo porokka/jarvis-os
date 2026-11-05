@@ -61,7 +61,7 @@ ACCOUNTS = {
     if addr
 }
 
-OWN_DOMAINS = {"poro-it.com", "hi-is.com", "alchemians1122.com"}
+OWN_DOMAINS = {d.strip().lower() for d in os.getenv("JARVIS_OWN_DOMAINS", "").split(",") if d.strip()}
 SKIP_FOLDER_FLAGS = {"\\Sent", "\\Drafts", "\\Trash", "\\Junk"}
 SKIP_FOLDER_NAMES = {"sent", "sent items", "drafts", "trash", "spam", "scheduled",
                      "calendar", "contacts", "notes", "journal", "tasks"}
