@@ -78,3 +78,7 @@ config/cloud_llm.json
 config/twilio.json
 config/email.json
 config/*.json
+
+# Local-only
+qwen_image_env/
+scratch_fix_tv.sh
