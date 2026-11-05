@@ -88,6 +88,8 @@ def exec_monitor_flights(args: Dict[str, Any] | None = None, **kwargs: Any) -> D
     return_date = str(args.get("return_date", "")).strip() or None
     currency = str(args.get("currency", "EUR")).strip().upper() or "EUR"
     interval_hours = float(args.get("interval_hours", 6) or 6)
+    max_stops = args.get("max_stops")
+    airline = str(args.get("airline", "")).strip() or None
 
     try:
         max_price = float(args.get("max_price"))
@@ -127,6 +129,8 @@ def exec_monitor_flights(args: Dict[str, Any] | None = None, **kwargs: Any) -> D
             "return_date": return_date,
             "max_price": max_price,
             "currency": currency,
+            "max_stops": int(max_stops) if max_stops is not None else None,
+            "airline": airline,
             "notify_chat_id": str(args.get("notify_chat_id") or DEFAULT_NOTIFY_CHAT),
         },
         "state": {},
@@ -272,6 +276,8 @@ TOOLS = [
                     "max_price": {"type": "number", "description": "Alert when price drops under this"},
                     "currency": {"type": "string", "description": "Default EUR"},
                     "interval_hours": {"type": "number", "description": "Check interval, default 6"},
+                    "max_stops": {"type": "integer", "description": "0 = direct only, 1 = at most one stop, etc."},
+                    "airline": {"type": "string", "description": "Only consider this airline, e.g. 'Finnair' or 'AY'"},
                 },
                 "required": ["origin", "destination", "depart_date", "max_price"],
             },

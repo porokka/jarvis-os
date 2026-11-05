@@ -23,5 +23,8 @@
   },
   "planner_model": "qwen3:14b",
   "tts": "orpheus",
-  "updated": "2026-08-10T00:00:00+03:00"
+  "opt_in_models": {
+    "uncensored": "hf.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:Q4_K_M"
+  },
+  "updated": "2026-08-16T00:00:00+03:00"
 }

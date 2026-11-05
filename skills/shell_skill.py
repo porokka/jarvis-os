@@ -373,12 +373,17 @@ TOOLS = [
     },
 ]
 
+# Executors are invoked as fn(**args) by the runner (plan_runner.dispatch_task)
+# and the ReAct server (react_server.py) / tool_executor.py. The exec_* function
+# signatures already match the tool-schema parameter names, so map them directly.
+# (Previously these were `lambda args: ...` single-dict wrappers, which raised
+# "unexpected keyword argument 'cmd'" whenever a tool was called with **kwargs.)
 TOOL_MAP = {
-    "shell":        lambda args: exec_shell(args["cmd"], args.get("confirmed", False)),
-    "read_file":    lambda args: exec_read_file(args["path"]),
-    "write_file":   lambda args: exec_write_file(args["filename"], args["content"], args.get("folder", "dev")),
-    "promote_file": lambda args: exec_promote(args["filename"], args["from_folder"], args["to_folder"]),
-    "list_stage":   lambda args: exec_list_stage(args.get("folder", "dev")),
+    "shell":        exec_shell,
+    "read_file":    exec_read_file,
+    "write_file":   exec_write_file,
+    "promote_file": exec_promote,
+    "list_stage":   exec_list_stage,
 }
 
 KEYWORDS = {

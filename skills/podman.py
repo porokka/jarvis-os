@@ -416,6 +416,95 @@ def _error_result(title: str, message: str, error: str = "") -> Dict[str, Any]:
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# JARVIS service containers (which services run under Podman)
+# ---------------------------------------------------------------------------
+# These are the long-running JARVIS services managed via Podman. Container
+# management actions (start/stop/restart/logs) are whitelisted to ONLY these
+# names, so the skill can never touch unrelated containers (e.g. sovereign-pg).
+JARVIS_SERVICES: Dict[str, Dict[str, Any]] = {
+    "redis":  {"container": "jarvis-redis", "port": 6379,
+               "desc": "Redis — session state, task queue (jarvis:tasks), memory"},
+    "qdrant": {"container": "qdrant",       "port": 6333,
+               "desc": "Qdrant — vector DB for semantic memory"},
+    "n8n":    {"container": "jarvis-n8n",   "port": 5678,
+               "desc": "n8n — automation workflow hub (podman-compose)"},
+}
+
+# Friendly aliases the router/LLM might produce → canonical service key.
+_SERVICE_ALIASES: Dict[str, str] = {
+    "jarvis-redis": "redis", "redis-server": "redis", "cache": "redis",
+    "jarvis-qdrant": "qdrant", "vector": "qdrant", "vectordb": "qdrant", "vector db": "qdrant",
+    "jarvis-n8n": "n8n", "automation": "n8n", "workflow": "n8n", "workflows": "n8n",
+}
+
+# Actions that manage the service containers (vs. the sandbox test/run/shell).
+_MGMT_ACTIONS = {"services", "ps", "status", "start", "stop", "restart", "logs"}
+
+
+def _resolve_service(name: str) -> Optional[str]:
+    key = (name or "").strip().lower()
+    if key in JARVIS_SERVICES:
+        return key
+    return _SERVICE_ALIASES.get(key)
+
+
+def _run_cmd(args, timeout: int = 30):
+    """Run `podman <args>` and return (returncode, combined_output)."""
+    import subprocess
+    try:
+        p = subprocess.run(["podman", *args], capture_output=True, text=True, timeout=timeout)
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def _service_state(container: str) -> str:
+    _, out = _run_cmd(["ps", "-a", "--filter", f"name=^{container}$", "--format", "{{.Status}}"], timeout=15)
+    return out.strip() or "not created"
+
+
+def _exec_service_action(action: str, service: str) -> Dict[str, Any]:
+    """List/manage the JARVIS podman service containers (whitelisted)."""
+    if action in ("services", "ps", "status"):
+        lines = []
+        for key, meta in JARVIS_SERVICES.items():
+            st = _service_state(meta["container"])
+            up = st.lower().startswith("up")
+            lines.append(f"{'UP  ' if up else 'DOWN'} {key:7} [{meta['container']}] :{meta['port']}  {st}  — {meta['desc']}")
+        return {
+            "ok": True,
+            "text": "JARVIS Podman services:\n" + "\n".join(lines),
+            "data": {"services": {k: {**v, "state": _service_state(v["container"])} for k, v in JARVIS_SERVICES.items()}},
+        }
+
+    key = _resolve_service(service)
+    if not key:
+        return _error_result(
+            "Podman service",
+            f"Unknown or non-JARVIS service: '{service}'. Known services: {', '.join(JARVIS_SERVICES)}.",
+            "unknown_service",
+        )
+    container = JARVIS_SERVICES[key]["container"]
+
+    if action == "logs":
+        rc, out = _run_cmd(["logs", "--tail", "40", container], timeout=20)
+        tail = "\n".join(out.splitlines()[-40:])
+        return {"ok": rc == 0, "text": f"{container} logs (last 40):\n{tail}",
+                "data": {"container": container, "rc": rc}}
+
+    # start / stop / restart
+    rc, out = _run_cmd([action, container], timeout=60)
+    st = _service_state(container)
+    ok = rc == 0
+    return {
+        "ok": ok,
+        "text": f"{action} {key} ({container}): {'ok' if ok else 'FAILED'} — now: {st}"
+                + (f"\n{out[:300]}" if out and not ok else ""),
+        "data": {"container": container, "action": action, "state": st, "rc": rc},
+    }
+
+
 def exec_podman(
     action: str,
     path: str = ".",
@@ -423,6 +512,7 @@ def exec_podman(
     command: Optional[str] = None,
     timeout: int = 120,
     network: bool = False,
+    service: str = "",
 ) -> Dict[str, Any]:
     """
     Main entrypoint for the Podman skill.
@@ -437,10 +527,11 @@ def exec_podman(
 
     action = (action or "").strip().lower()
 
-    if action not in {"test", "run", "shell"}:
+    if action not in ({"test", "run", "shell"} | _MGMT_ACTIONS):
         return _error_result(
             "Podman",
-            "Available actions are: test, run, shell.",
+            "Available actions: services/status, start, stop, restart, logs "
+            "(manage JARVIS service containers) or test, run, shell (sandbox code).",
             "invalid_action",
         )
 
@@ -450,6 +541,11 @@ def exec_podman(
             "Podman is not available. Please install Podman and ensure it is on PATH.",
             "podman_not_found",
         )
+
+    # Service-container management (jarvis-redis, qdrant, jarvis-n8n) — handled
+    # before workspace resolution since these actions don't need a path.
+    if action in _MGMT_ACTIONS:
+        return _exec_service_action(action, service)
 
     # Resolve workspace
     workspace = str(Path(path).expanduser().resolve())
@@ -552,17 +648,24 @@ TOOLS = [
         "function": {
             "name": "podman",
             "description": (
-                "Run code or tests inside an isolated Podman container. "
-                "Auto-detects language and image from workspace contents. "
-                "Actions: test (run test suite), run (arbitrary command), shell (get shell command)."
+                "Manage JARVIS Podman services and run sandboxed code. "
+                "JARVIS services running under Podman are: redis (jarvis-redis :6379), "
+                "qdrant (:6333), n8n (jarvis-n8n :5678). "
+                "Service actions: status/services (list all + up/down), start, stop, restart, logs "
+                "(use the 'service' arg). Sandbox actions: test, run, shell (use the 'path' arg)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["test", "run", "shell"],
-                        "description": "Action to perform.",
+                        "enum": ["status", "services", "start", "stop", "restart", "logs", "test", "run", "shell"],
+                        "description": "Service mgmt (status/start/stop/restart/logs) or sandbox (test/run/shell).",
+                    },
+                    "service": {
+                        "type": "string",
+                        "enum": ["redis", "qdrant", "n8n"],
+                        "description": "Which JARVIS service for start/stop/restart/logs. Not needed for status.",
                     },
                     "path": {
                         "type": "string",
@@ -598,17 +701,29 @@ TOOL_MAP = {
 
 KEYWORDS = {
     "podman": [
+        "podman",
+        "container",
+        "containers",
+        "service status",
+        "is redis running",
+        "is redis up",
+        "where is redis",
+        "start redis",
+        "restart redis",
+        "start n8n",
+        "restart n8n",
+        "start qdrant",
+        "n8n container",
+        "redis container",
+        "qdrant container",
+        "container logs",
+        "docker ps",
         "test",
         "run tests",
         "pytest",
-        "podman",
-        "container",
         "sandbox",
         "unit test",
         "run code",
-        "cargo test",
-        "npm test",
-        "go test",
     ],
 }
 

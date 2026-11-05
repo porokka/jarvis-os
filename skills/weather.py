@@ -350,6 +350,16 @@ TOOL_MAP = {
     "weather": exec_weather,
 }
 
+# Registered with skills/loader.py's constraint-validator registry (see
+# Projects/OperationJarvis/constraint-extraction-design in the vault) — lets
+# the deep-agent loop know a temperature/rain constraint should be checked
+# with THIS tool, BEFORE the main search, without that mapping living as
+# travel-specific prose in agent_loop_core.py's system prompt.
+CONSTRAINT_VALIDATORS = {
+    "temperature": {"tool": "weather", "args": {"action": "forecast"}, "order": "pre_search"},
+    "rain":        {"tool": "weather", "args": {"action": "forecast"}, "order": "pre_search"},
+}
+
 KEYWORDS = {
     "weather": [
         "weather",

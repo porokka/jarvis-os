@@ -204,6 +204,10 @@ def load_skills() -> List[Dict[str, Any]]:
             if not isinstance(skill_meta, dict):
                 skill_meta = {}
 
+            constraint_validators = getattr(mod, "CONSTRAINT_VALIDATORS", {})
+            if not isinstance(constraint_validators, dict):
+                constraint_validators = {}
+
             init_fn = getattr(mod, "init", None)
             if callable(init_fn):
                 init_fn()
@@ -256,6 +260,7 @@ def load_skills() -> List[Dict[str, Any]]:
                     "tool_map": validated_tool_map,
                     "keywords": validated_keywords,
                     "skill_meta": validated_skill_meta,
+                    "constraint_validators": constraint_validators,
                 }
             )
 
@@ -282,6 +287,20 @@ def get_all_tool_map() -> Dict[str, Any]:
     merged: Dict[str, Any] = {}
     for skill in _loaded_skills:
         merged.update(skill["tool_map"])
+    return merged
+
+
+def get_all_constraint_validators() -> Dict[str, Any]:
+    """Return merged {constraint_field: {tool, args, order}} dict from all
+    loaded skills — see Projects/OperationJarvis/constraint-extraction-design
+    in the vault. A skill registers CONSTRAINT_VALIDATORS the same way it
+    registers TOOLS/TOOL_MAP; the deep-agent loop reads this to know which
+    tool validates a given constraint field and whether to run it before or
+    after the main search, without that logic living in prose in the loop's
+    system prompt."""
+    merged: Dict[str, Any] = {}
+    for skill in _loaded_skills:
+        merged.update(skill.get("constraint_validators", {}))
     return merged
 
 

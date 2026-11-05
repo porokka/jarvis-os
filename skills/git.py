@@ -313,7 +313,7 @@ SKILL_META = {
         "stash",
         "blame",
     ],
-    "route": "code",
+    "route": "tools",
     "tools": {
         "git": {
             "intent_aliases": [
@@ -360,7 +360,7 @@ SKILL_META = {
                 "ignore files",
                 "add to gitignore",
             ],
-            "route": "code",
+            "route": "tools",
         }
     },
 }

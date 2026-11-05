@@ -23,6 +23,9 @@
     "git": true,
     "python": true,
     "terminal": true,
-    "monitor_printer": true
+    "monitor_printer": true,
+    "espresso": true,
+    "flux": false,
+    "qwen_image": true
   }
 }

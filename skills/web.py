@@ -73,7 +73,11 @@ def exec_web_search(query: str) -> str:
             # Older package import fallback
             from duckduckgo_search import DDGS
 
-        results = DDGS().text(query, max_results=5)
+        # Raised 5 -> 10: for time-sensitive queries ("this week's AI news")
+        # the top handful of DDG hits are often aggregator/tracker pages
+        # with no concrete snippet content — more results gives the
+        # synthesis step a better chance of hitting an actual article.
+        results = DDGS().text(query, max_results=10)
         if not results:
             return "No results found."
 
@@ -90,7 +94,7 @@ def exec_web_search(query: str) -> str:
                 line += f"\n  {body}"
             lines.append(line)
 
-        return _truncate("\n".join(lines), 4000)
+        return _truncate("\n".join(lines), 6000)
 
     except ImportError:
         return (

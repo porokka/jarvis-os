@@ -164,24 +164,27 @@ def _dedupe_items(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 def _send_telegram_message(token: str, chat_id: str, message: str) -> bool:
     """Send one Telegram message. Returns False on failure, never raises."""
-    # Telegram hard limit is 4096 chars
-    if len(message) > 4000:
-        message = message[:4000].rsplit("\n", 1)[0] + "\n\n<i>...truncated</i>"
     try:
-        url  = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = urllib.parse.urlencode({
-            "chat_id":                  chat_id,
-            "text":                     message,
-            "parse_mode":               "HTML",
-            "disable_web_page_preview": "true",
-        }).encode()
-        urllib.request.urlopen(
-            urllib.request.Request(
-                url, data=data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            ),
-            timeout=8,
-        )
+        import sys, time
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from services.telegram_gateway import TelegramGateway
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        for i, piece in enumerate(TelegramGateway._split_for_telegram(message) or [""]):
+            if i:
+                time.sleep(0.3)
+            data = urllib.parse.urlencode({
+                "chat_id":                  chat_id,
+                "text":                     piece,
+                "parse_mode":               "HTML",
+                "disable_web_page_preview": "true",
+            }).encode()
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    url, data=data,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+                timeout=8,
+            )
         return True
     except Exception:
         return False  # Never let Telegram failure break the skill response

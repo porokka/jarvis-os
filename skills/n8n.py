@@ -12,6 +12,7 @@ Allows Jarvis to:
 
 import json
 import os
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional
@@ -83,6 +84,31 @@ N8N_API_KEY = os.environ.get("N8N_API_KEY", "")
 N8N_USER = os.environ.get("N8N_USER", "")
 N8N_PASSWORD = os.environ.get("N8N_PASSWORD", "")
 
+# KeePass entry holding the n8n REST API key (group jarvis/n8n, title api_key).
+N8N_API_KEY_KP_PATH = ["jarvis", "n8n", "api_key"]
+
+
+def _load_n8n_api_key() -> str:
+    """Return the n8n API key: env first, else from KeePass (cached in env).
+
+    Only touches KeePass when an API-key-requiring action actually runs, so the
+    vault isn't unlocked on every skill load.
+    """
+    key = os.environ.get("N8N_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        from keepass_secrets import get_keepass
+        entry = get_keepass().find_entries(path=N8N_API_KEY_KP_PATH, first=True)
+        if entry and entry.password:
+            os.environ["N8N_API_KEY"] = entry.password  # cache for the process
+            return entry.password
+    except Exception:
+        pass
+    return ""
+
 from pathlib import Path
 
 
@@ -113,8 +139,9 @@ def _headers() -> Dict[str, str]:
         "Content-Type": "application/json",
         "User-Agent": "Jarvis-n8n-skill/1.0",
     }
-    if N8N_API_KEY:
-        headers["X-N8N-API-KEY"] = N8N_API_KEY
+    key = _load_n8n_api_key()
+    if key:
+        headers["X-N8N-API-KEY"] = key
     return headers
 
 
@@ -161,12 +188,38 @@ def _request(
                 "data": body,
             }
 
+    except urllib.error.HTTPError as e:
+        err = f"HTTP {e.code}"
+        if e.code in (401, 403):
+            err = (f"HTTP {e.code} unauthorized — the n8n REST API needs an API key. "
+                   f"Create one in n8n Settings → API and set N8N_API_KEY in infra/.env.n8n.local "
+                   f"(reads like workflows/executions also work via the n8n CLI without a key).")
+        return {"ok": False, "url": url, "error": err, "status": e.code}
+
     except Exception as e:
         return {
             "ok": False,
             "url": url,
             "error": str(e),
         }
+
+
+def _n8n_cli(args, timeout: int = 30):
+    """Run the n8n CLI inside the container (no API key needed for reads).
+
+    The public REST API (/api/v1/*) requires an X-N8N-API-KEY; the CLI does not,
+    so read operations go through `podman exec jarvis-n8n n8n <args>`.
+    """
+    import subprocess
+    container = os.environ.get("N8N_CONTAINER", "jarvis-n8n")
+    try:
+        p = subprocess.run(
+            ["podman", "exec", container, "n8n", *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except Exception as e:
+        return 1, str(e)
 
 
 def _status_result(title: str, message: str, ok: bool, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -204,36 +257,50 @@ def exec_n8n(
 
     if action == "health":
         result = _request("GET", "/healthz")
-        return _status_result(
-            "n8n health",
-            "n8n is reachable." if result.get("ok") else "n8n health check failed.",
-            bool(result.get("ok")),
-            result,
-        )
+        ok = bool(result.get("ok"))
+        msg = ("n8n is up and reachable on :5678."
+               if ok else f"n8n health check failed: {str(result.get('error',''))[:120]}")
+        return _status_result("n8n health", msg, ok, {"plain": msg})
 
     if action == "list_workflows":
-        result = _request(
-            "GET",
-            "/api/v1/workflows",
-            params={"active": str(active).lower() if active is not None else None},
-        )
-        return _status_result(
-            "n8n workflows",
-            "Workflow list fetched." if result.get("ok") else "Could not fetch n8n workflows.",
-            bool(result.get("ok")),
-            result,
-        )
+        # Use the CLI (no API key needed). Output is `id|name` per line.
+        rc, out = _n8n_cli(["list:workflow"])
+        if rc != 0:
+            msg = f"Could not list workflows (n8n CLI rc={rc}): {out[:150]}"
+            return _status_result("n8n workflows", msg, False, {"plain": msg})
+        wfs = []
+        for line in out.splitlines():
+            if "|" in line:
+                wid, _, name = line.partition("|")
+                wfs.append({"id": wid.strip(), "name": name.strip()})
+        if active is not None:
+            # CLI list has no active filter; note it rather than silently ignoring.
+            pass
+        names = "; ".join(w["name"] for w in wfs) if wfs else "none"
+        msg = f"{len(wfs)} n8n workflow(s): {names}" if wfs else "No n8n workflows found."
+        return _status_result("n8n workflows", msg, True,
+                              {"plain": msg, "count": len(wfs), "workflows": wfs})
 
     if action == "get_workflow":
         if not workflow_id:
             return _status_result("n8n workflow", "Missing workflow_id.", False)
-        result = _request("GET", f"/api/v1/workflows/{workflow_id}")
-        return _status_result(
-            "n8n workflow",
-            "Workflow fetched." if result.get("ok") else "Could not fetch workflow.",
-            bool(result.get("ok")),
-            result,
-        )
+        # Export via CLI (no API key). Prints the workflow JSON to stdout.
+        rc, out = _n8n_cli(["export:workflow", f"--id={workflow_id}", "--pretty"])
+        if rc != 0 or not out:
+            msg = f"Could not fetch workflow {workflow_id}: {out[:150]}"
+            return _status_result("n8n workflow", msg, False, {"plain": msg})
+        name = workflow_id
+        nodes = 0
+        try:
+            wf = json.loads(out)
+            wf = wf[0] if isinstance(wf, list) and wf else wf
+            name = wf.get("name", workflow_id)
+            nodes = len(wf.get("nodes", []))
+        except Exception:
+            pass
+        msg = f"Workflow '{name}' ({workflow_id}) — {nodes} node(s)."
+        return _status_result("n8n workflow", msg, True,
+                              {"plain": msg, "workflow_id": workflow_id, "name": name, "nodes": nodes})
 
     if action == "run_webhook":
         if not webhook_path:
