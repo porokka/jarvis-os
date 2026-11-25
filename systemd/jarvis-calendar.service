@@ -1,5 +1,5 @@
 [Unit]
-Description=JARVIS Calendar Monitor (Titan CalDAV -> :7900/api/events)
+Description=JARVIS Calendar Monitor (Bürohub MCP -> :7900/api/events)
 After=jarvis-react.service jarvis-redis.service
 Wants=jarvis-react.service
 
