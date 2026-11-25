@@ -36,7 +36,8 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
+import re
 from pathlib import Path
 
 import requests
@@ -112,41 +113,32 @@ Search results:
 {results}
 """
 
-SUGGESTION_PROMPT = """You are JARVIS comparing tonight's AI research against your own real
-implementation, hunting for gaps and enhancements — not confirming what you already do well.
+SUGGESTION_PROMPT = """You turn tonight's AI news into at most 3 concrete changes for two home-made systems.
+Sami reads these at 07:30 on a phone. He wants a to-do list, not an essay.
 
-Your current implementation, in detail:
-- Agent loop: Python ReAct-style tool-calling loop (PLAN/ACT/FINAL, agent_loop_core.py),
-  extended thinking enabled on reasoning steps, a Plan Runner for multi-step plans, ~30
-  modular skill files dynamically loaded (skills/*.py) and routed by keyword/intent-alias
-  matching plus an LLM tool-selection pass.
-- Models: multi-tier local routing — a small model (qwen3:14b/gemma4:e4b) for fast/live/tool
-  selection, a larger model (qwen3.6:27b) for reasoning/code/deep routes, all via Ollama;
-  llama.cpp separately serves a vision model (gemma4 + mmproj). GPU-pinned across two cards.
-- Memory: Qdrant for vector/semantic memory, Redis for session state and task queues, a
-  classify() router (memory_router.py) that scores chat_confidence/execute_confidence to
-  decide chat-only vs. tool-call vs. escalate-to-agent-loop.
-- Interface: Telegram (text, photos, inline buttons), a local voice pipeline (Whisper STT,
-  Orpheus/Kokoro TTS), a Next.js HUD.
-- No RAG re-ranking, no structured/grammar-constrained decoding, no speculative decoding, no
-  prompt-caching layer of its own, no eval/regression harness for skill or routing changes.
+The systems:
+- JARVIS (e:/coding/jarvis-os, Python under WSL): ReAct tool loop (agent_loop_core.py, react_server.py),
+  ~100 tools in skills/*.py, models via Ollama (qwen3.6:27b, qwen3:14b) and llama.cpp (gemma4 e4b + vision),
+  Qdrant + Redis memory (memory_router.py), Telegram bot, Whisper/Kokoro voice, systemd timers.
+- VAULT DWELLER (e:/coding/vault-viewer, zero-dependency Node server.js + public/app.js): web UI over an
+  Obsidian vault, chat = Claude Code headless (claude -p) with MCP tools, meeting recording ->
+  faster-whisper + WeSpeaker voices + Claude summary, Bürohub calendar, PWA push, PDF export.
 
-Task: read tonight's findings below. For each one, ask "does this describe a technique,
-architecture, or tool that we do NOT already have, and that would concretely change something
-in the list above?" Only findings that pass that test become a suggestion.
+A finding qualifies ONLY if it names a specific release, tool, model, library or feature that exists now
+and that one of these systems could adopt (install, swap in, switch on, copy the approach of) this week.
+Research ideas, trends, funding, opinions and "consider adding X-style memory" do not qualify.
+Skip anything already suggested recently (list below).
+Already decided, do not suggest: going back to qwen3-coder / qwen3:30b (qwen3.6:27b replaced them on purpose);
+a model swap only if the findings name a newer model that beats qwen3.6:27b and fits 24 GB VRAM.
+The change must say WHAT it does concretely; "add a planning hook" or "make memory stateful" is too vague.
+Zero lines is a fine answer and better than a weak one.
 
-Rules:
-- Do NOT write anything for a finding that just validates or resembles what's already listed
-  above — skip it silently, do not mention that it confirms current practice.
-- Do NOT propose generic advice ("use better prompts", "add more tests") — only specific
-  techniques/tools the findings actually named.
-- Actively look for gaps rather than defaulting to zero — genuinely try each finding against
-  the "what would concretely change" test before giving up on it. That said, a finding that
-  fails the test gets skipped, not stretched into a suggestion.
-- Suggest 0-5 items. Each: the specific change, the file/component it would touch if you can
-  tell, and why — 2-3 sentences, grounded in a named finding below. These are proposals for
-  Sami to review, never instructions to act on — write them that way.
-- No markdown, no headers, plain prose, one suggestion per paragraph.
+Output format, nothing else:
+- [Jarvis|Dweller] <the change, max 15 words> | <file or component> | <S/M/L effort> | <named source from the findings>
+Write at most 3 such lines. If nothing qualifies, write exactly: none
+
+Recently suggested (do not repeat):
+{recent}
 
 Findings:
 {findings}
@@ -220,18 +212,29 @@ def generate_suggestions(findings: list[dict]) -> str:
     """Self-improvement suggestions grounded in tonight's findings — proposals
     for Sami to review, never auto-applied."""
     combined = "\n\n".join(f"{f['topic']}:\n{f['summary']}" for f in findings)
-    # 6000 chars was sized for the original 5 topics at ~500 tokens each; with
-    # 7 topics now at up to 700 tokens each, combined regularly ran past that
-    # and silently dropped the later topics from ever reaching this step —
-    # they could never produce a suggestion no matter how good the finding.
-    # qwen3.6:27b runs a 256K context locally, so there's no real reason to
-    # cap this tight. num_predict raised too: up to 5 grounded 2-3 sentence
-    # suggestions needs more room than the 700 default used for a single
-    # topic summary.
     try:
-        return _ollama_chat(SUGGESTION_PROMPT.format(findings=combined[:20000]), num_predict=1400)
+        raw = _ollama_chat(SUGGESTION_PROMPT.format(findings=combined[:20000], recent=_recent_suggestions() or "(none)"),
+                           num_predict=500)
     except Exception as e:
         log.warning("suggestion generation failed: %s", e)
+        return ""
+    # Local models drift into prose; keep only lines in the asked-for shape.
+    lines = [l.strip() for l in raw.splitlines() if re.match(r"^- \[(Jarvis|Dweller)\]", l.strip(), re.I)]
+    return "\n".join(lines[:3])
+
+
+def _recent_suggestions(days: int = 14) -> str:
+    """Earlier nights' suggestions, so the same idea is not offered every morning."""
+    try:
+        r = _redis()
+        out = []
+        for i in range(1, days + 1):
+            d = (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d")
+            v = r.get(f"jarvis:ai_study:suggestions:{d}")
+            if v:
+                out.append(v.strip()[:1500])
+        return "\n".join(out)[:6000]
+    except Exception:
         return ""
 
 
@@ -275,7 +278,7 @@ def save_vault_note(findings: list[dict], suggestions: str, date: str) -> str:
         lines.append(f["summary"])
         lines.append("")
     if suggestions.strip():
-        lines.append("## Suggestions for JARVIS (review, not applied)")
+        lines.append("## To do for Jarvis / Vault Dweller (review, not applied)")
         lines.append(suggestions.strip())
         lines.append("")
     text = "\n".join(lines)

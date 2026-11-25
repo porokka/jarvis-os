@@ -421,16 +421,16 @@ def section_ai_study() -> str:
     """Last night's AI-study digest (ai_study_agent.py, 02:00 timer)."""
     try:
         r = _redis()
-        digest = r.get("jarvis:ai_study:latest")
-        if not digest:
+        # 2026-11-25: only the to-do lines for Jarvis / Vault Dweller (max 3,
+        # one line each). The news itself was several KB of prose every
+        # morning; it stays in the vault note Daily/AIStudy/<date>.md.
+        date = r.get("jarvis:ai_study:last_date")
+        if not date or date < (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d"):
             return ""
-        # No tight cap here — the digest is legitimately several KB across
-        # 5-6 topics, and _send_telegram now chunks arbitrarily long text
-        # into ordered messages instead of the old single 3900-char send.
-        # An 800-char cap used to cut this to roughly one topic every
-        # morning regardless of chunking; this sanity backstop just guards
-        # against a runaway digest, not normal-length nights.
-        return "AI study (last night):\n" + digest[:9000]
+        todo = (r.get(f"jarvis:ai_study:suggestions:{date}") or "").strip()
+        if not todo:
+            return ""
+        return "From last night's AI news, worth doing:\n" + todo[:1200]
     except Exception as e:
         log.warning("ai_study section failed: %s", e)
         return ""
