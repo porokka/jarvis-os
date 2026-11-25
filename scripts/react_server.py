@@ -6095,6 +6095,16 @@ class ReactHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            # Schemas of the tools POST /api/tool will run (HTTP_TOOL_ALLOWLIST),
+            # for the Vault Dweller chat's Jarvis MCP server (vault-viewer/jarvis-mcp.js).
+            if path == "/api/tool-schemas":
+                self._json_response({"tools": [
+                    {"name": t["function"]["name"],
+                     "description": t["function"].get("description", ""),
+                     "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}}}
+                    for t in TOOLS if t.get("function", {}).get("name") in HTTP_TOOL_ALLOWLIST]})
+                return
+
             if path == "/api/models":
                 cfg = load_model_config()
                 self._json_response({"models": cfg.get("models", {}), "planner_model": get_planner_model()})
