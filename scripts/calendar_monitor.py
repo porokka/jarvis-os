@@ -61,7 +61,11 @@ def _load_dotenv(path: Path) -> None:
 _load_dotenv(PROJECT_ROOT / ".env")
 
 MCP_URL = os.getenv("BUROHUB_MCP_URL", "https://burohub.app/api/mcp")
-CLAUDE_JSON = Path(os.getenv("BUROHUB_CLAUDE_JSON", "/mnt/c/Users/Sami Porokka/.claude.json"))
+def _claude_json() -> list[Path]:
+    """BUROHUB_CLAUDE_JSON, else every Windows user's ~/.claude.json (no user name in the code: public repo)."""
+    if os.getenv("BUROHUB_CLAUDE_JSON"):
+        return [Path(os.environ["BUROHUB_CLAUDE_JSON"])]
+    return sorted(Path("/mnt/c/Users").glob("*/.claude.json"))
 JARVIS_EVENTS = os.getenv("JARVIS_API_URL", "http://127.0.0.1:7900").rstrip("/") + "/api/events"
 STATE_FILE = Path(os.getenv("JARVIS_CAL_STATE", str(PROJECT_ROOT / "data" / "calendar_monitor_state.json")))
 POLL_INTERVAL = int(os.getenv("JARVIS_CAL_INTERVAL", "300"))
@@ -74,14 +78,15 @@ def _token() -> str:
     tok = os.getenv("BUROHUB_MCP_TOKEN", "").strip()
     if tok:
         return tok
-    try:
-        j = json.loads(CLAUDE_JSON.read_text(encoding="utf-8"))
+    for f in _claude_json():
+        try:
+            j = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
         for s in [j.get("mcpServers")] + [p.get("mcpServers") for p in (j.get("projects") or {}).values() if p]:
             a = ((s or {}).get("burohub") or {}).get("headers", {}).get("Authorization", "")
             if a:
                 return a.split()[-1]
-    except Exception:
-        pass
     raise RuntimeError("no Bürohub MCP token (BUROHUB_MCP_TOKEN in .env)")
 
 
