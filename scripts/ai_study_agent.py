@@ -137,6 +137,10 @@ Output format, nothing else:
 - [Jarvis|Dweller] <the change, max 15 words> | <file or component> | <S/M/L effort> | <named source from the findings>
 Write at most 3 such lines. If nothing qualifies, write exactly: none
 
+What is installed right now (checked live tonight). Never suggest updating to a version at or
+below these, and never suggest pulling a model that is already listed or that does not fit 24 GB VRAM:
+{stack}
+
 Recently suggested (do not repeat):
 {recent}
 
@@ -213,14 +217,73 @@ def generate_suggestions(findings: list[dict]) -> str:
     for Sami to review, never auto-applied."""
     combined = "\n\n".join(f"{f['topic']}:\n{f['summary']}" for f in findings)
     try:
-        raw = _ollama_chat(SUGGESTION_PROMPT.format(findings=combined[:20000], recent=_recent_suggestions() or "(none)"),
+        raw = _ollama_chat(SUGGESTION_PROMPT.format(findings=combined[:20000], recent=_recent_suggestions() or "(none)",
+                                                     stack=_stack_text()),
                            num_predict=500)
     except Exception as e:
         log.warning("suggestion generation failed: %s", e)
         return ""
     # Local models drift into prose; keep only lines in the asked-for shape.
     lines = [l.strip() for l in raw.splitlines() if re.match(r"^- \[(Jarvis|Dweller)\]", l.strip(), re.I)]
+    lines = [l for l in lines if not _already_have(l)]
     return "\n".join(lines[:3])
+
+
+def _ver(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+def _stack() -> dict:
+    """Installed versions and models, so the study does not suggest what is already there."""
+    st = {"ollama": "", "llamacpp_build": 0, "models": []}
+    try:
+        st["ollama"] = requests.get(f"{OLLAMA_URL}/api/version", timeout=10).json().get("version", "")
+        st["models"] = [(m["name"], round(m["size"] / 1e9, 1))
+                        for m in requests.get(f"{OLLAMA_URL}/api/tags", timeout=10).json().get("models", [])]
+    except Exception:
+        pass
+    try:
+        import subprocess
+        out = subprocess.run([os.environ.get("LLAMA_SERVER_BIN", "/mnt/e/coding/llama.cpp/build/bin/llama-server"), "--version"],
+                             capture_output=True, text=True, timeout=30)
+        m = re.search(r"build (\d+)", out.stdout + out.stderr)
+        st["llamacpp_build"] = int(m.group(1)) if m else 0
+    except Exception:
+        pass
+    return st
+
+
+_STACK = None
+
+
+def _stack_text() -> str:
+    global _STACK
+    _STACK = _STACK or _stack()
+    s = _STACK
+    models = ", ".join(f"{n} ({g} GB)" for n, g in s["models"]) or "?"
+    return "\n".join([
+        f"- Ollama {s['ollama'] or '?'}",
+        f"- llama.cpp build {s['llamacpp_build'] or '?'} (Gemma 4 E4B + vision on an 8 GB 3060 Ti)",
+        f"- Ollama models: {models}",
+        "- Vault Dweller chat uses Claude (cloud) through Claude Code; it does not run local models",
+    ])
+
+
+def _already_have(line: str) -> bool:
+    """Drops 'update Ollama to vX' when vX <= installed, and pulls of models already installed."""
+    s = _STACK or _stack()
+    low = line.lower()
+    m = re.search(r"ollama[^|]*?v?(\d+\.\d+(?:\.\d+)?)", low)
+    if m and s["ollama"] and "ollama" in low.split("|")[0] and _ver(m.group(1)) <= _ver(s["ollama"]):
+        return True
+    m = re.search(r"llama\.cpp[^|]*?(?:build|b)\s?(\d{4,6})", low)
+    if m and s["llamacpp_build"] and int(m.group(1)) <= s["llamacpp_build"]:
+        return True
+    for name, _ in s["models"]:
+        base = name.split(":")[0].split("/")[-1].lower()
+        if len(base) > 4 and base in low and ("pull" in low or "install" in low):
+            return True
+    return False
 
 
 def _recent_suggestions(days: int = 14) -> str:
